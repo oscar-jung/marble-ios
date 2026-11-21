@@ -2,6 +2,10 @@
 """Parse and verify marble's LUN0 GPT from the shim's dumps (shim.dump=gpt).
 
   tools/gpt_marble.py show [DIR]     DIR = build-local/backup/lun0-gpt
+  tools/gpt_marble.py build [SRC] [OUT]
+                                    SRC = build-local/backup/lun0-gpt,
+                                    OUT = build-local/gpt-new: userdata ends
+                                    at USERDATA_LAST, new "ios" after it
 
 DIR holds gpt-primary.bin (LBA 0 .. first usable - 1) and gpt-backup.bin
 (last usable + 1 .. backup header). Blocks are 4,096 bytes. Checks both
@@ -98,10 +102,95 @@ def show(d):
     print("all checks passed")
 
 
+# ---- new layout (docs/gpt-plan.md) ----
+IOS_BLOCKS = 32 << 18                       # 32 GiB of 4 KiB blocks
+ALIGN = 256                                 # 1 MiB
+HFS_PLUS = uuid.UUID("48465300-0000-11AA-AA11-00306543ECAC")
+
+
+def put_header(blk_hdr, ecrc, hsize):
+    h = bytearray(blk_hdr)
+    struct.pack_into("<I", h, 88, ecrc)
+    struct.pack_into("<I", h, 16, 0)
+    struct.pack_into("<I", h, 16, zlib.crc32(bytes(h[:hsize])))
+    return bytes(h)
+
+
+def build(src, out):
+    pri, bak, hp, hb, ep, eb = load(src)
+    assert hp["crc_ok"] and hb["crc_ok"] and ep == eb and zlib.crc32(ep) == hp["ecrc"], "source GPT invalid"
+    parts = parse_entries(ep, hp["nent"], hp["esz"])
+    assert len(parts) == 33, "unexpected partition count"
+    ud = [p for p in parts if p["name"] == "userdata"]
+    assert len(ud) == 1 and ud[0]["last"] == hp["last_usable"], "userdata is not the last partition"
+    assert not [p for p in parts if p["name"] == "ios"], "ios already exists"
+    lu = hp["last_usable"]
+    ios_first = (lu + 1 - IOS_BLOCKS) // ALIGN * ALIGN
+    ud_last = ios_first - 1
+    assert ud_last > ud[0]["first"] + (64 << 18), "userdata would get too small"
+    used = {p["index"] for p in parts}
+    slot = min(i for i in range(hp["nent"]) if i not in used)
+
+    esz = hp["esz"]
+    ents = bytearray(ep)
+    struct.pack_into("<Q", ents, ud[0]["index"] * esz + 40, ud_last)
+    new = bytearray(esz)
+    new[0:16] = HFS_PLUS.bytes_le
+    # partition GUID derived from the disk GUID: rebuilding gives the same bytes
+    new[16:32] = uuid.uuid5(hp["disk_guid"], "marble-ios/ios").bytes_le
+    struct.pack_into("<QQQ", new, 32, ios_first, lu, 0)
+    name = "ios".encode("utf-16-le")
+    new[56:56 + len(name)] = name
+    assert ents[slot * esz:(slot + 1) * esz] == bytes(esz), "slot not empty"
+    ents[slot * esz:(slot + 1) * esz] = new
+    ents = bytes(ents)
+    ecrc = zlib.crc32(ents)
+
+    npri = bytearray(pri)
+    npri[BLOCK:2 * BLOCK] = put_header(pri[BLOCK:2 * BLOCK], ecrc, hp["hsize"])
+    npri[hp["entries_lba"] * BLOCK:hp["entries_lba"] * BLOCK + len(ents)] = ents
+    nbak = bytearray(bak)
+    nbak[-BLOCK:] = put_header(bak[-BLOCK:], ecrc, hb["hsize"])
+    off = (hb["entries_lba"] - (lu + 1)) * BLOCK
+    nbak[off:off + len(ents)] = ents
+
+    os.makedirs(out, exist_ok=True)
+    for fn, data in (("gpt-primary.bin", npri), ("gpt-backup.bin", nbak)):
+        open(os.path.join(out, fn), "wb").write(data)
+    print(f"userdata: {ud[0]['first']}..{ud_last} ({(ud_last - ud[0]['first'] + 1) / 256:.0f} MiB), "
+          f"ios: slot {slot}, {ios_first}..{lu} ({(lu - ios_first + 1) / 256:.0f} MiB)")
+
+    # every changed byte must be one we meant to change
+    expect = {
+        "gpt-primary.bin": [(BLOCK + 16, 4), (BLOCK + 88, 4),
+                            (hp["entries_lba"] * BLOCK + ud[0]["index"] * esz + 40, 8),
+                            (hp["entries_lba"] * BLOCK + slot * esz, esz)],
+        "gpt-backup.bin": [(len(bak) - BLOCK + 16, 4), (len(bak) - BLOCK + 88, 4),
+                           (off + ud[0]["index"] * esz + 40, 8), (off + slot * esz, esz)],
+    }
+    for fn, old, data in (("gpt-primary.bin", pri, npri), ("gpt-backup.bin", bak, nbak)):
+        assert len(old) == len(data)
+        changed = [i for i in range(len(old)) if old[i] != data[i]]
+        allowed = set()
+        for o, n in expect[fn]:
+            allowed.update(range(o, o + n))
+        stray = [i for i in changed if i not in allowed]
+        assert not stray, f"{fn}: unexpected changes at {stray[:8]}"
+        print(f"{fn}: {len(changed)} bytes changed, all inside the expected fields "
+              f"(header CRC, entry CRC, userdata last LBA, new entry)")
+        for o, n in expect[fn]:
+            print(f"  +{o:#07x} {n:3}: {bytes(old[o:o + n]).hex()[:32]} -> {bytes(data[o:o + n]).hex()[:32]}")
+
+
 def main() -> None:
-    if len(sys.argv) < 2 or sys.argv[1] != "show":
+    backup = os.path.join(ROOT, "build-local", "backup", "lun0-gpt")
+    if len(sys.argv) >= 2 and sys.argv[1] == "show":
+        show(sys.argv[2] if len(sys.argv) > 2 else backup)
+    elif len(sys.argv) >= 2 and sys.argv[1] == "build":
+        build(sys.argv[2] if len(sys.argv) > 2 else backup,
+              sys.argv[3] if len(sys.argv) > 3 else os.path.join(ROOT, "build-local", "gpt-new"))
+    else:
         sys.exit(__doc__)
-    show(sys.argv[2] if len(sys.argv) > 2 else os.path.join(ROOT, "build-local", "backup", "lun0-gpt"))
 
 
 if __name__ == "__main__":

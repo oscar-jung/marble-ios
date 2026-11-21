@@ -50,6 +50,12 @@
 - 검증: 원본 대비 바뀐 바이트가 userdata 엔트리의 last_lba, 새 엔트리, 두 헤더의 CRC 필드뿐인지 diff로 확인. 겹침/정렬/범위 검사
 - 추가 검증: 같은 크기의 희소(sparse) 디스크 이미지에 GPT 영역만 써서 macOS `gpt`/gptfdisk로 읽어 보기
 
+**결과 (2026-11-22):** `tools/gpt_marble.py build` → `build-local/gpt-new/`
+- userdata 3,107,328–53,491,455 (196,813 MiB), ios slot 33: 53,491,456–61,880,314 (32,769 MiB), 파티션 GUID는 디스크 GUID에서 uuid5로 고정 (다시 만들어도 같은 바이트)
+- 원본 대비 바뀐 바이트: 파일마다 49바이트, 전부 의도한 필드 안 (헤더 CRC 4, 엔트리 CRC 4, userdata last LBA, 새 엔트리 128 중 0이 아닌 부분). 보호 MBR과 LBA 4–5는 동일
+- `show`로 재검증 통과, 별도 코드(binascii CRC, 수동 오프셋)로도 재검증: CRC, alt 상호 참조, 겹침 없음, usable 61,880,309 블록 전부 파티션으로 덮임
+- sha256: primary `6fb3f0a6…`, backup `3be0eb34…`
+
 ### 3. 쓰기 (사용자 확인 필요)
 - **전제: Android 데이터 백업** (사진 등, /data 사용 17 GB). userdata는 어차피 초기화됨
 - shim `shim.gptwrite=1`: 페이로드에 든 새 GPT를 LUN0에 씀. 순서: backup 엔트리+헤더 → primary 엔트리+헤더 (중간에 끊겨도 한쪽 헤더는 유효). 쓰기 범위는 GPT 블록으로 하드코딩 제한. 쓴 뒤 다시 읽어 비교 결과를 USB로 출력
