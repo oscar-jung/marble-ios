@@ -9,18 +9,22 @@
 - iOS 16.7.16 (iPhone10,3): 루트 4.90 GiB + Cryptex SystemOS(dyld 공유 캐시) 2.45 GiB = 약 7.4 GiB (압축 유지), 압축 없이 약 10.6 GiB. 여기에 /private/var 공간 필요
 - cust 2 GiB: 공유 캐시도 안 들어감. super: 여유 약 8 MiB
 
-## 현재 LUN0 (shim UFS 프로브, M5b)
+## 현재 LUN0 (단계 1 실측, 2026-11-22, `tools/gpt_marble.py show`)
 
 - 4,096 B 블록 × 61,880,320 = 241,720 MiB
-- 파티션 33개. 마지막이 `userdata`: 시작 LBA `0x2F6A00` (3,107,328), 약 229,581 MiB (≈ 58,772,736 블록), f2fs + 메타데이터 암호화
-- 끝까지 남는 블록, GPT 헤더 필드(엔트리 수/크기, first/last usable LBA, backup 위치)는 **단계 1에서 정확히 측정** (지금 숫자는 MiB 반올림 표시에서 역산한 값)
+- primary 헤더 LBA 1, 엔트리 LBA 2–3 (**64개 × 128 B**), first usable 6. backup 엔트리 LBA 61,880,315–316, backup 헤더 LBA 61,880,319, last usable 61,880,314
+- 두 헤더 CRC, 두 엔트리 배열 CRC(`c67848c5`) 정상, 두 배열 동일, 보호 MBR 정상
+- 파티션 33개 사용, **빈 엔트리 31개** → 새 엔트리 추가에 문제 없음. 파티션 사이 빈 공간 없음, 끝에도 없음
+- `userdata` (idx 32): LBA 3,107,328 – 61,880,314 (58,772,987 블록, 229,582 MiB)
+- **주의:** LUN0에는 부트로더가 읽는 `devinfo`(언락 상태, idx 15), `misc`, `frp`, `keystore`, `metadata`도 있음. GPT가 깨지면 ABL이 devinfo를 못 찾을 수 있으므로 "부트로더는 LUN0 밖이라 안전"이라는 처음 가정은 틀림 → 아래 쓰기 순서와 검증이 중요
+- 백업: `build-local/backup/lun0-gpt/gpt-primary.bin` (LBA 0–5, sha256 `7f3a6dd9…`), `gpt-backup.bin` (LBA 61,880,315–319, sha256 `62cfa8ff…`)
 
-## 새 배치 (안)
+## 새 배치 (안, 실측값 기준)
 
-| 파티션 | 시작 | 크기 | 비고 |
-|---|---|---|---|
-| userdata | `0x2F6A00` (그대로) | 약 197.6 GiB (−32 GiB) | 끝 LBA만 줄임, 1 MiB 정렬 |
-| **ios** (새로) | userdata 끝 + 1 (1 MiB 정렬) | **32 GiB** (8,388,608 블록) | 타입 GUID: Apple HFS+ `48465300-0000-11AA-AA11-00306543ECAC`, 이름 `ios` |
+| 파티션 | first LBA | last LBA | 크기 | 비고 |
+|---|---|---|---|---|
+| userdata (idx 32) | 3,107,328 (그대로) | **53,491,455** | 50,384,128 블록 = 196,813 MiB (192.2 GiB) | last LBA만 바꿈 |
+| **ios** (빈 엔트리 idx 33) | **53,491,456** (1 MiB 정렬) | 61,880,314 | 8,388,859 블록 = 32 GiB + 약 1 MiB | 타입 Apple HFS+ `48465300-0000-11AA-AA11-00306543ECAC`, 이름 `ios`, 속성 0 |
 
 - 다른 32개 파티션 엔트리는 바이트 단위로 그대로 둔다 (부트로더/모뎀/persist 등 무관)
 - XNU는 `rd=ufsroot0 ufsroot=ios`로 그대로 찾음 (sweet_ufs의 GPT 이름 검색)
@@ -59,7 +63,8 @@
 ## 되돌리기
 
 - **정상 롤백:** 단계 1 백업을 같은 shim 쓰기 경로로 복원 → `fastboot -w` → 원래 배치의 Android
-- **GPT가 깨진 경우:** 부트로더(xbl/abl)는 LUN0 밖(LUN1/2/4)에 있어서 fastboot 진입과 `fastboot boot`(shim)는 영향을 받지 않을 것으로 보임 → shim으로 백업 복원. 쓰기 전에 이를 확인하는 단계: LUN0 GPT를 건드리지 않은 상태에서 ABL이 LUN0에서 읽는 파티션(misc, devinfo, frp 등의 위치)을 단계 1에서 목록으로 확인
+- **GPT가 깨진 경우:** 부트로더 코드(xbl/abl)는 LUN0 밖이지만 ABL이 읽는 devinfo/misc/frp는 LUN0 GPT로 찾음. 한쪽 헤더가 깨져도 UEFI GPT 처리는 다른 쪽(backup ↔ primary)으로 복구하는 것이 일반적이므로, **언제나 최소 한 벌은 유효하도록** 쓰기 순서를 둠: backup 엔트리 → backup 헤더 → 다시 읽어 검증 → primary 엔트리 → primary 헤더 → 다시 읽어 검증. 두 벌 모두 깨진 상태가 되는 순간이 없음. 기존 엔트리 33개 중 바뀌는 것은 userdata의 last LBA 8바이트뿐이라 devinfo 등의 위치는 그대로
+- 그래도 fastboot 진입이 안 되면 shim을 쓸 수 없음 → 이 경우가 유일한 큰 위험
 - **최악:** fastboot 진입 불가 시 EDL(9008)뿐인데 Xiaomi는 인증 계정이 필요함 → 이 경우를 피하려고 다른 엔트리를 건드리지 않고, 쓰기 순서와 읽기 검증을 둔다
 
 ## 결정이 필요한 것

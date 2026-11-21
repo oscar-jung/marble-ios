@@ -276,20 +276,8 @@ void page_ufs(void);
  * a text line "MARBLE-DUMP-BEGIN <name> <bytes>", then exactly <bytes> raw
  * bytes, then "MARBLE-DUMP-END". Host: tools/usbdump.py. Reads only.
  */
-void ufs_dump(const char *name)
+static void dump_range(const char *name, uint64_t first, uint64_t count)
 {
-	uint64_t first, count;
-
-	page_ufs();
-	if (!ufs_ready || !usb_configured()) {
-		con_printf("DUMP: %s", !ufs_ready ? "UFS NOT READY" : "NO USB HOST");
-		return;
-	}
-	stage = "ufs dump";
-	if (gpt_find(0, name, &first, &count)) {
-		con_printf("DUMP: PARTITION %s NOT FOUND ON LUN0", name);
-		return;
-	}
 	con_printf("DUMP: %s LBA %lX, %lu BLOCKS (%lu MIB)", name, first, count, count >> 8);
 	con_printf("MARBLE-DUMP-BEGIN %s %lu", name, count * BLOCK);
 	usb_flush(5000);
@@ -310,6 +298,59 @@ void ufs_dump(const char *name)
 	uint64_t ms = (ticks() - t0) / (rsr("cntfrq_el0") / 1000);
 	con_printf("MARBLE-DUMP-END %s READ ERRORS %u, %lu MS (%lu KIB/S)", name, errors, ms,
 		   ms ? (count * BLOCK / 1024) * 1000 / ms : 0);
+}
+
+/*
+ * shim.dump=gpt: LUN 0's two GPT areas, as "gpt-primary" (LBA 0 up to the
+ * first usable LBA: protective MBR, header, entries) and "gpt-backup" (after
+ * the last usable LBA up to the backup header). The header fields go to
+ * the log first. Read only (docs/gpt-plan.md step 1).
+ */
+static void dump_gpt(void)
+{
+	if (read_blocks(0, 0, 2, data)) {
+		con_printf("DUMP GPT: LBA 0-1 READ ERROR");
+		return;
+	}
+	const volatile uint8_t *h = data + BLOCK;
+	if (!(h[0] == 'E' && h[1] == 'F' && h[2] == 'I' && h[3] == ' ')) {
+		con_printf("DUMP GPT: NO HEADER AT LBA 1");
+		return;
+	}
+	uint64_t my = le64p(h + 24), alt = le64p(h + 32), fu = le64p(h + 40), lu = le64p(h + 48);
+	uint64_t elba = le64p(h + 72);
+	uint32_t nent = le32p(h + 80), esz = le32p(h + 84);
+	con_printf("GPT HDR: REV %08X SIZE %u MY %lu ALT %lu FIRST USABLE %lu LAST USABLE %lu",
+		   le32p(h + 8), le32p(h + 12), my, alt, fu, lu);
+	con_printf("GPT HDR: ENTRIES AT %lu, %u x %u B, HDR CRC %08X, ENTRY CRC %08X",
+		   elba, nent, esz, le32p(h + 16), le32p(h + 88));
+	if (my != 1 || fu < 2 || fu > 64 || alt <= lu || alt - lu > 64) {
+		con_printf("DUMP GPT: UNEXPECTED LAYOUT, NOT DUMPED");
+		return;
+	}
+	dump_range("gpt-primary", 0, fu);
+	dump_range("gpt-backup", lu + 1, alt - lu);
+}
+
+void ufs_dump(const char *name)
+{
+	uint64_t first, count;
+
+	page_ufs();
+	if (!ufs_ready || !usb_configured()) {
+		con_printf("DUMP: %s", !ufs_ready ? "UFS NOT READY" : "NO USB HOST");
+		return;
+	}
+	stage = "ufs dump";
+	if (name[0] == 'g' && name[1] == 'p' && name[2] == 't' && !name[3]) {
+		dump_gpt();
+		return;
+	}
+	if (gpt_find(0, name, &first, &count)) {
+		con_printf("DUMP: PARTITION %s NOT FOUND ON LUN0", name);
+		return;
+	}
+	dump_range(name, first, count);
 }
 
 void page_ufs(void)
