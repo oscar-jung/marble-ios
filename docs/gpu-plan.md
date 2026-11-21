@@ -82,6 +82,8 @@ G0 ─┬─ G1 (커널 Adreno) ── G2 (user client + Mesa) ──┐
 
 - **확인됨 (2026-11-22, `adb bugreport`의 dmesg, 루트 없이):** kgsl이 요청하는 파일 = `a730_sqe.fw`, `gmu_gen70000.bin`, `a730_zap.mdt` + `a730_zap.b01`/`.b02` (A725도 A730 펌웨어 사용). 클럭 드라이버 `gpucc-waipio` (SM8450), SMMU `3da0000.kgsl-smmu` (컨텍스트: gfx3d_user/lpac/secure), GMU `3d68000`, GPU `3d00000`. `/vendor/firmware`는 shell 권한으로 목록·읽기 불가 → 파일 확보는 루트 또는 stock ROM의 vendor 이미지 필요
 - 참고: 지금 Android는 Samsung One UI 포트 ROM (빌드 prop이 SM-S911N로 보임). 실기기는 `ro.product.vendor.device=marble`, `ro.soc.model=SM7475`
+- **펌웨어 확보 ✅ (2026-11-22):** 폰 vendor와 같은 빌드인 공식 OTA `marble_global-ota_full-OS3.0.4.0.VMRMIXM-user-15.0-38f732ce3d.zip`(Xiaomi CDN, 5.7 GB)에서 `tools/payload_remote.py`로 HTTP range 요청만 써서 `vendor`(EROFS, 1.5 GiB)만 받음 → `dump.erofs`(brew `erofs-utils`)로 `/firmware/`에서 추출 → `build-local/fw/gpu/` (재배포 불가, 커밋 안 함)
+  - `a730_sqe.fw` 74,676 B, `gmu_gen70000.bin` 57,272 B, `a730_zap.mdt` 4,044 B + `.b00`/`.b01`/`.b02`, 합친 `a730_zap.mbn` 12,088 B (PAS에 그대로 넘기기 좋음), `a730_zap.elf`
 - Android 부팅 상태에서 (루트 필요): GPU 펌웨어 파일명·dmesg (`kgsl|adreno|gmu|sqe|zap`), `/vendor/firmware`에서 해당 파일 복사 → `build-local/fw/`
 - 현재 폰이 Android 초기화 상태라 루트(Magisk)가 없으면, `/vendor`는 루트 없이도 읽힘 (`adb shell ls /vendor/firmware`, `adb pull`) — dmesg만 루트 필요
 
