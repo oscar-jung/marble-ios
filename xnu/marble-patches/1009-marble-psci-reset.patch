@@ -1,0 +1,23 @@
+diff --git a/osfmk/arm64/machine_routines.c b/osfmk/arm64/machine_routines.c
+index 5a70934..63fd670 100644
+--- a/osfmk/arm64/machine_routines.c
++++ b/osfmk/arm64/machine_routines.c
+@@ -753,6 +753,18 @@ halt_all_cpus(boolean_t reboot)
+ 		printf("CPU halted\n");
+ 		PEHaltRestart(kPEHaltCPU);
+ 	}
++#if defined(SWEET_BOARD_MARBLE)
++	/*
++	 * marble: no platform driver resets the SoC, so PEHaltRestart returns.
++	 * Give the USB console (bsd/dev/sweet_usb.c) a moment to send the last
++	 * lines, then ask the firmware: PSCI SYSTEM_RESET / SYSTEM_OFF over SMC.
++	 */
++	delay(300 * 1000);
++	{
++		register uint64_t x0 __asm__("x0") = reboot ? 0x84000009 : 0x84000008;
++		__asm__ volatile ("smc #0" : "+r"(x0) :: "x1", "x2", "x3", "memory");
++	}
++#endif
+ 	while (1) {
+ 		;
+ 	}

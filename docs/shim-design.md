@@ -565,3 +565,13 @@ ios-sweet 패치를 적용한 트리(`xnu-8796.141.3` + 0001–0081 + 1000)를 �
 - 시험: `sweetusbpanic=5` (호스트 연결 5초 후 강제 패닉) → 패닉 리포트 전체 수신, 이어서 `usblog.py --reboot` → Android 50초 만에 복귀
 - debug=0xc에서 패닉 흐름: `panic_spin_shmcon` ("handshake structure not initialized") → `panic_spin_forever` → flush 루프
 
+### 2026-11-21 — 패닉 심볼 변환 + USB 셸 ✅ (patch 1008, 1009, `build-local/logs/msh-1.log`)
+
+- `tools/symbolize.py LOG`: 패닉 리포트의 caller/PC/LR/lr 주소를 `atos`로 함수:줄로 변환 (리턴 주소는 -4). 시험 패닉: `ud_thread (sweet_usb.c:921)` ← `panic` ← `panic_trap_to_debugger` …
+- 1008: log 장치에 bulk OUT 추가 → `cons_cinput()` → /dev/console 입력. tty가 에코와 줄 편집을 처리
+- `userland/msh.c`: libc/dyld 없는 정적 arm64 셸 (raw syscall, Xcode `ld -static`, ad-hoc 서명). PID 1(/sbin/launchd)로 /dev/console에서 동작. 명령: ls, cat, hd, stat, cd, mkdir, rm, mounts, sysctl, uname, run(posix_spawn), sleep, sync, reboot
+- `tools/usbshell.py`: 터미널 raw 모드로 키 입력 전송, 출력 표시 (Ctrl-] 종료). `--run CMD`로 스크립트 실행
+- 폰 (램디스크 루트 `make xnu XNU_RAMDISK=../userland/out/msh`): `help`, `ls /dev`, `mounts` (mockfs /, devfs /dev), `uname`, `sysctl hw.ncpu` = 8 모두 USB로 왕복
+- `reboot` 1차: "MACH Reboot"에서 멈춤 (marble엔 SoC 리셋 드라이버 없음) → 1009: PSCI SYSTEM_RESET 폴백 → Android 48초 만에 복귀
+- `tools/mkroot.sh INIT`: HFS+ 시험 루트 생성 (`make -C userland root`는 msh를 launchd로). cust 재플래시는 아직 안 함
+
