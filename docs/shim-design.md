@@ -611,3 +611,12 @@ ios-sweet 패치를 적용한 트리(`xnu-8796.141.3` + 0001–0081 + 1000)를 �
 - 2차: `/ is read-write` → **`apply: 321243 entries, 0 errors`** → `/private/var/mobile` 501:501, `/private/var/db/diagnostics` 272:272, `/bin/ps` 0:0
 - ⚠️ **sweetlog 겹침:** ios-sweet UFS 드라이버는 `ufsrw=1`이면 파티션 마지막 4,100 KiB에 10초마다 콘솔 로그를 씀. 우리 HFS(32 GiB)는 파티션(32 GiB+1 MiB)의 끝 774블록(약 3 MiB, 예비 볼륨 헤더 포함)과 겹침 → 이 부팅 동안 덮어썼을 수 있음. 발견 즉시 sync·정상 언마운트·재부팅. 기본 cmdline에 `sweetlog=0` 추가. HFS 상태는 아직 검증 안 함 (파티션 덤프 후 `fsck_hfs -n` 필요)
 
+### 2026-11-22 — 루트 v3: ios-sweet 손질 + init 선택, 소유자 재적용 ✅ (`build-local/logs/ios-3.log`)
+
+- `tools/iosroot_tweaks.py`: ios-sweet `sweet-root-tweaks.py`(vendored `third_party/ios-sweet/tools/sweet_root_tweaks.py`)를 sudo 없이 실행. chown/chmod는 기록 → manifest에 65개 추가 (기존 IPSW 파일은 원래 소유자 유지, 새 파일은 스크립트가 지정한 소유자)
+  - launchd.plist `_PanicOnCrash` 끔·CommCenter 제거, containers, Setup/마이그레이션 건너뛰기, VirtualAudio 비활성, MediaToolbox recorder 끔, SpringBoard watchdog 끔
+- msh → `/usr/appleinternal/sbin/launchd.msh`: boot-arg `launchdsuffix=msh`일 때만. 없으면 커널이 `/sbin/launchd` 실행
+- 전체 재플래시 (26/26, 520 s; sweetlog가 덮어썼을 수 있는 끝부분도 새로). 플래시 직후 `fastboot boot`가 멈춘 것처럼 보였지만 결국 부팅됨
+- msh (`ios-msh.img`: `ufsrw=1 rootrw=1 launchdsuffix=msh sweetlog=0`): `apply` 321,308개, 오류 48개 = 옮긴 VirtualAudio 원래 경로 + 없어진 launchd.development (예상대로)
+- 다음: `ios-launchd.img` (ios-sweet boot-args: `unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 -noprogress`, 이미지는 `/sbin/launchd`) 부팅 + USB 로그
+
