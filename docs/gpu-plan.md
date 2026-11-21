@@ -30,8 +30,7 @@ IOServiceMatching("IOAcceleratorES")         Metal, QuartzCore, OpenGLES, Sprite
 
 각 단계는 USB 로그/USB 셸로 독립 검증 가능하게 자름. 위험이 큰 것부터 앞에 둠.
 
-### G0. 소프트웨어 화면 확인 ✅ 2026-11-22
-- **결과: 폰에 iOS 잠금 화면 표시됨** (CA 소프트웨어 렌더러 → SWEET FB, `ios-launchd.img`)
+### G0. 소프트웨어 화면 확인 (작음, 바로)
 - 지금 이미지로 부팅 → 폰 화면에 SpringBoard(잠금 화면 등)가 보이는지 확인. 안 보이면 marble 패널 경로(스플래시 FB stride 4320, DSC video 모드, 1125x2436 → 1080x2400 크롭) 점검
 - `sweetfb_hz` 기본 10 Hz. 이게 GPU 작업 전 기준선(fps, CPU 사용)
 - 목적: GPU 작업 중에도 항상 돌아갈 수 있는 화면 확보
@@ -81,6 +80,8 @@ G0 ─┬─ G1 (커널 Adreno) ── G2 (user client + Mesa) ──┐
 
 ## 4. 미리 필요한 것 (사용자 쪽)
 
+- **확인됨 (2026-11-22, `adb bugreport`의 dmesg, 루트 없이):** kgsl이 요청하는 파일 = `a730_sqe.fw`, `gmu_gen70000.bin`, `a730_zap.mdt` + `a730_zap.b01`/`.b02` (A725도 A730 펌웨어 사용). 클럭 드라이버 `gpucc-waipio` (SM8450), SMMU `3da0000.kgsl-smmu` (컨텍스트: gfx3d_user/lpac/secure), GMU `3d68000`, GPU `3d00000`. `/vendor/firmware`는 shell 권한으로 목록·읽기 불가 → 파일 확보는 루트 또는 stock ROM의 vendor 이미지 필요
+- 참고: 지금 Android는 Samsung One UI 포트 ROM (빌드 prop이 SM-S911N로 보임). 실기기는 `ro.product.vendor.device=marble`, `ro.soc.model=SM7475`
 - Android 부팅 상태에서 (루트 필요): GPU 펌웨어 파일명·dmesg (`kgsl|adreno|gmu|sqe|zap`), `/vendor/firmware`에서 해당 파일 복사 → `build-local/fw/`
 - 현재 폰이 Android 초기화 상태라 루트(Magisk)가 없으면, `/vendor`는 루트 없이도 읽힘 (`adb shell ls /vendor/firmware`, `adb pull`) — dmesg만 루트 필요
 
