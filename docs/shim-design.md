@@ -620,3 +620,13 @@ ios-sweet 패치를 적용한 트리(`xnu-8796.141.3` + 0001–0081 + 1000)를 �
 - msh (`ios-msh.img`: `ufsrw=1 rootrw=1 launchdsuffix=msh sweetlog=0`): `apply` 321,308개, 오류 48개 = 옮긴 VirtualAudio 원래 경로 + 없어진 launchd.development (예상대로)
 - 다음: `ios-launchd.img` (ios-sweet boot-args: `unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 -noprogress`, 이미지는 `/sbin/launchd`) 부팅 + USB 로그
 
+
+### 2026-11-22 — Apple `/sbin/launchd` 부팅 → SpringBoard 실행 ✅ (`build-local/logs/launchd-1.log`)
+
+- `ios-launchd.img` (ios-sweet boot-args, `sweetlog=0`). HFS 저널 재생 후 `hfs: mounted iOSRoot`, `root volume is not authenticated (error 25); continuing unsealed`
+- `load_init_program: /sbin/launchd` → `Early boot complete. Continuing system boot.`
+- 초기 작업: mount_hfs, seputil, keybagd, usermanagerd(페르소나 세션), launchd_cache_loader 등 → 데몬 약 100개 exec (logd, configd, amfid, runningboardd, lockdownd, ...)
+- **SpringBoard 실행** (스레드 샘플상 대기 중), **backboardd**: SweetHIDTouch/Buttons 열기 성공, `IOMobileFramebuffer`/AppleCLCD 열기 + SWEET FB 셀렉터 57/15/22 OK
+- 막힌 곳: backboardd가 `IOAcceleratorES`(GPU)를 계속 찾음 → 0개 (수백 번 재시도). 렌더러가 없어 화면 합성 단계로 못 넘어감 → **다음 목표 = GPU(IOAcceleratorES) 경로**
+- 반복 크래시(무해, 나중에): fairplayd.H2, bluetoothd 재시작 루프 (각 55회 / 10분)
+- 참고: 재시작 루프 때문에 usblog `--quiet-secs`가 끝나지 않음 → 수동 중지. host python은 `build-local/venv/bin/python` 사용 (시스템 python에 pyusb 없음)
