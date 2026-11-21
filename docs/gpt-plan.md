@@ -70,9 +70,13 @@
 
 **실행 순서 (각각 확인 후):**
 1. `make CMDLINE="shim.usb=1 shim.writetest=cust"`: UFS 쓰기 경로 시험 (cust 한 블록, 원복됨)
-2. `make gptwrite GPT_MODE=dry`: 읽기만. 예상 출력 = backup LBA 61,880,315(엔트리)·61,880,319(헤더), primary LBA 2(엔트리)·1(헤더) "WOULD WRITE"
+2. `make gptwrite GPT_MODE=dry`: 읽기만. 쓸 블록 목록 출력
 3. Android 데이터 백업 (사용자)
 4. `make gptwrite` → 결과 확인 → `fastboot -w` → Android 첫 부팅
+
+**1·2 결과 (2026-11-22, 폰):**
+- writetest (`build-local/logs/writetest-1.log`): cust LBA 748,031 — 패턴 쓰기 RC 0, sync RC 0, 읽기 일치 → 원래 내용 쓰기 RC 0, 읽기 일치 → **PASS, 블록 원복**
+- dry run (`build-local/logs/gptdry-1.log`): blob OK, 디스크 = 백업과 동일, 쓸 블록 4개: backup LBA 61,880,316(엔트리)·61,880,319(헤더), primary LBA 3(엔트리)·1(헤더). **쓰기 명령 없음**. (바뀌는 엔트리 32·33번은 엔트리 배열 두 번째 블록에 있음: 2단계 diff의 +0x3028/+0x1028과 일치)
 
 ### 4. iOS 파티션 채우기 (이후 작업)
 - Mac에서 HFS+ 이미지 생성 → IPSW 루트 + Cryptex 내용을 `ditto --hfsCompression`으로 복사 (압축 유지) → Android sparse 이미지로 변환해 `fastboot flash ios` (ABL이 새 GPT를 읽은 뒤)
