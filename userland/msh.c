@@ -18,6 +18,11 @@ typedef unsigned short uint16_t;
 typedef unsigned char uint8_t;
 
 #define SYS_exit             1
+#define SYS_link             9
+#define SYS_chmod            15
+#define SYS_symlink          57
+#define SYS_mount            167
+#define SYS_lchown           364
 #define SYS_read             3
 #define SYS_write            4
 #define SYS_open             5
@@ -47,6 +52,7 @@ typedef unsigned char uint8_t;
 #define O_DIRECTORY 0x100000
 #define F_GETPATH   50
 #define MNT_NOWAIT  2
+#define MNT_UPDATE  0x00010000
 
 /* Raw syscall: returns the result, or -errno (carry set) on failure. */
 static long
@@ -443,6 +449,88 @@ cmd_run(char **argv)
 	puts_("]\n");
 }
 
+/* "OCTAL" -> value */
+static uint32_t
+octal(const char *s)
+{
+	uint32_t v = 0;
+	for (; *s >= '0' && *s <= '7'; s++) {
+		v = v * 8 + (uint32_t)(*s - '0');
+	}
+	return v;
+}
+
+/*
+ * apply FILE: ownership/mode manifest from tools/mkiosroot_mac.sh, one entry
+ * per line: "UID<TAB>GID<TAB>OCTAL_MODE<TAB>TYPE(d/f/l)<TAB>/PATH". The HFS
+ * image was written on a Mac without root, so every file belongs to the
+ * builder; this puts back what the IPSW had. lchown first (it may clear
+ * setuid), then chmod (not for symlinks).
+ */
+static void
+cmd_apply(const char *file)
+{
+	static char buf[65536 + 4096];
+	long fd = S3(SYS_open, file, O_RDONLY, 0);
+	if (fail(file, fd)) {
+		return;
+	}
+	long have = 0, n;
+	uint64_t done = 0, errs = 0;
+	for (;;) {
+		n = S3(SYS_read, fd, buf + have, 65536);
+		if (n < 0) {
+			fail("read", n);
+			break;
+		}
+		have += n;
+		long start = 0;
+		for (long i = 0; i < have; i++) {
+			if (buf[i] != '\n') {          /* the manifest ends with a newline */
+				continue;
+			}
+			buf[i] = 0;
+			char *f[5];
+			int k = 0;
+			char *q = buf + start;
+			f[k++] = q;
+			for (; *q && k < 5; q++) {
+				if (*q == '\t') {
+					*q = 0;
+					f[k++] = q + 1;
+				}
+			}
+			start = i + 1;
+			if (k != 5 || f[4][0] != '/') {
+				continue;
+			}
+			long r = S3(SYS_lchown, f[4], num(f[0]), num(f[1]));
+			if (r == 0 && f[3][0] != 'l') {
+				r = S2(SYS_chmod, f[4], octal(f[2]));
+			}
+			if (r < 0 && errs++ < 10) {
+				fail(f[4], r);
+			}
+			if ((++done % 20000) == 0) {
+				puts_("  ");
+				putu(done, 0, 10, ' ');
+				puts_(" entries\n");
+			}
+		}
+		memcpy(buf, buf + start, (size_t)(have - start));
+		have -= start;
+		if (n == 0) {
+			break;
+		}
+	}
+	S1(SYS_close, fd);
+	puts_("apply: ");
+	putu(done, 0, 10, ' ');
+	puts_(" entries, ");
+	putu(errs, 0, 10, ' ');
+	puts_(" errors\n");
+}
+
 static void
 cmd_sleep(uint64_t secs)
 {
@@ -457,7 +545,10 @@ help(void)
 	    "  ls [dir]  cat FILE  hd FILE [OFF [LEN]]  stat PATH  pwd  cd DIR\n"
 	    "  mkdir DIR  rmdir DIR  rm FILE  readlink PATH  echo ...\n"
 	    "  mounts  sysctl NAME  uname  sync  sleep SECS\n"
-	    "  run /PATH [ARGS]  (posix_spawn + wait)   reboot\n");
+	    "  run /PATH [ARGS]  (posix_spawn + wait)   reboot\n"
+	    "  mountrw  (remount / read-write; needs boot-arg ufsrw=1)\n"
+	    "  chown UID GID PATH  chmod OCTAL PATH  ln SRC DST  ln -s TARGET DST\n"
+	    "  apply MANIFEST  (owners/modes, tools/mkiosroot_mac.sh)\n");
 }
 
 static void
@@ -526,6 +617,34 @@ dispatch(int argc, char **argv)
 		cmd_sleep(num(a1));
 	} else if (seq(c, "run") && a1) {
 		cmd_run(argv + 1);
+	} else if (seq(c, "mountrw")) {
+		/*
+		 * struct hfs_mount_args as mount_hfs passes it: the kernel reads the
+		 * device path pointer first (VFSLOCALARGS), the HFS fields after it.
+		 * VNOVAL (-1) leaves owner/mask/encoding as they are. NULL data -> EFAULT.
+		 */
+		static const char dev[] = "/dev/ufsroot0";
+		struct {
+			const char *fspec;
+			uint32_t uid, gid;
+			uint16_t mask, pad;
+			uint32_t encoding;
+			int tz[2];
+			int flags, jtbuf, jflags, jdisable;
+		} args = { dev, 0xffffffffu, 0xffffffffu, 0xffff, 0, 0xffffffffu, { 0, 0 }, 0, 0, 0, 0 };
+		if (!fail("mount -u /", S4(SYS_mount, "hfs", "/", MNT_UPDATE, &args))) {
+			puts_("/ is read-write\n");
+		}
+	} else if (seq(c, "chown") && argc > 3) {
+		fail(argv[3], S3(SYS_lchown, argv[3], num(argv[1]), num(argv[2])));
+	} else if (seq(c, "chmod") && argc > 2) {
+		fail(argv[2], S2(SYS_chmod, argv[2], octal(argv[1])));
+	} else if (seq(c, "ln") && argc > 3 && seq(argv[1], "-s")) {
+		fail(argv[3], S2(SYS_symlink, argv[2], argv[3]));
+	} else if (seq(c, "ln") && argc > 2) {
+		fail(argv[2], S2(SYS_link, argv[1], argv[2]));
+	} else if (seq(c, "apply") && a1) {
+		cmd_apply(a1);
 	} else if (seq(c, "reboot")) {
 		S0(SYS_sync);
 		fail("reboot", S2(SYS_reboot, 0, 0));

@@ -598,3 +598,16 @@ ios-sweet 패치를 적용한 트리(`xnu-8796.141.3` + 0001–0081 + 1000)를 �
 - 루트 내역: PrivateFrameworks 1.85 GiB, LinguisticData 616 MiB, Frameworks 408 MiB, Fonts 350 MiB, PreinstalledAssetsV2 338 MiB, usr 352 MiB (standalone 166 MiB), private 306 MiB, Applications 128 MiB (143개)
 - 결론: 공유 캐시만 2.45 GiB라 **cust(2 GiB)에는 셸 수준 유저랜드도 안 들어감**. 압축 유지 시 약 7.4 GiB, 압축 없이 약 10.6 GiB + /private/var 데이터 영역 필요 → 새 파티션 16~32 GiB 권장
 
+### 2026-11-22 — iOS 16.7.16 루트를 `ios` 파티션에, msh가 그 위에서 PID 1 ✅ (`build-local/logs/ios-1.log`, `ios-2.log`)
+
+- 이미지: 32 GiB 대소문자 구분 Journaled HFS+ (`tools/mkiosroot_mac.py`로 정리, sudo 없이 Mac에서)
+  - 소유자: DMG를 owners on으로 붙여 uid/gid/mode 321,209개 기록 → owners off로 붙여 복사 → 폰에서 msh `apply`로 복원
+  - ditto가 APFS 압축을 유지함 (16만 7천 개) → SWEET 커널은 못 풂 → `afscexpand`로 전부 해제, 사용 11 GiB
+  - `/.file`(모드 000, 읽기 불가)은 빈 파일로 다시 만듦. 공유 캐시 44개 하드링크, Cryptex 전용 파일 19개, logd 저장소, keybag (ios-sweet mkiosroot.sh와 같음)
+  - init: msh를 `/usr/appleinternal/sbin/launchd.development`에 (DEVELOPMENT 커널이 `/sbin/launchd`보다 먼저 시도). `/sbin/launchd`는 원본 그대로
+- `tools/img2simg.py` (FILL/RAW, 왕복 sha256 검증) → `fastboot flash ios` 19 GiB, 8분 39초
+- 부팅 (`rd=ufsroot0 ufsroot=ios ufsrw=1`): `root_device on / (hfs, 32768 MiB, 21145 MiB free)`, msh 동작
+- `mountrw` 1차 EFAULT: HFS는 VFSLOCALARGS라 data의 첫 포인터(fspec)를 읽음 → `hfs_mount_args`(fspec `/dev/ufsroot0`, 나머지 VNOVAL) 전달로 수정. msh만 바꾼 이미지는 `tools/simgdiff.py`로 바뀐 91블록(364 KiB)만 플래시 (DONT_CARE)
+- 2차: `/ is read-write` → **`apply: 321243 entries, 0 errors`** → `/private/var/mobile` 501:501, `/private/var/db/diagnostics` 272:272, `/bin/ps` 0:0
+- ⚠️ **sweetlog 겹침:** ios-sweet UFS 드라이버는 `ufsrw=1`이면 파티션 마지막 4,100 KiB에 10초마다 콘솔 로그를 씀. 우리 HFS(32 GiB)는 파티션(32 GiB+1 MiB)의 끝 774블록(약 3 MiB, 예비 볼륨 헤더 포함)과 겹침 → 이 부팅 동안 덮어썼을 수 있음. 발견 즉시 sync·정상 언마운트·재부팅. 기본 cmdline에 `sweetlog=0` 추가. HFS 상태는 아직 검증 안 함 (파티션 덤프 후 `fsck_hfs -n` 필요)
+
