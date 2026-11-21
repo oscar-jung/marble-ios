@@ -583,3 +583,18 @@ ios-sweet 패치를 적용한 트리(`xnu-8796.141.3` + 0001–0081 + 1000)를 �
 - 2차: `0x400`에 HFS+ 볼륨 헤더 `H+`, `0x4000000`(64 MiB 뒤)은 원래 cust 데이터. `reboot` → Android 48초 복귀
 - 이제 폰 디버깅 사이클: 빌드 → `phone-run.sh` → `usbshell.py` (명령/로그) → 패닉 시 `symbolize.py` → `reboot`. 사진 불필요
 
+### 2026-11-22 — iOS 16.7.16 (iPhone10,3, 20H392) 루트 크기 실측
+
+- super 여유 공간: `lpdump` 기준 약 8 MiB (포팅롬이 9,216 MiB를 거의 다 씀) → iOS 루트 후보에서 제외
+- IPSW 6.17 GB (`build-local/ipsw/`, 저장소 밖). BuildManifest d22ap Erase: `MinimumSystemPartition` 5,374 MB
+- iOS 16은 dyld 공유 캐시가 루트 밖 **Cryptex1 SystemOS** 볼륨에 있음 (`dyld_shared_cache_arm64` + 서브캐시 43개, arm64 = A11용)
+
+| 볼륨 | DMG | 컨테이너 | 사용 (APFS 압축 상태) | 논리 크기 |
+|---|---|---|---|---|
+| OS 루트 | 087-86698-044 | 5.25 GiB | **4.90 GiB** | 7.50 GiB |
+| Cryptex1 SystemOS | 087-86593-047 | 2.55 GiB | **2.45 GiB** | 3.13 GiB |
+| Cryptex1 AppOS | 087-86715-047 | 10 MiB | — | — |
+
+- 루트 내역: PrivateFrameworks 1.85 GiB, LinguisticData 616 MiB, Frameworks 408 MiB, Fonts 350 MiB, PreinstalledAssetsV2 338 MiB, usr 352 MiB (standalone 166 MiB), private 306 MiB, Applications 128 MiB (143개)
+- 결론: 공유 캐시만 2.45 GiB라 **cust(2 GiB)에는 셸 수준 유저랜드도 안 들어감**. 압축 유지 시 약 7.4 GiB, 압축 없이 약 10.6 GiB + /private/var 데이터 영역 필요 → 새 파티션 16~32 GiB 권장
+
