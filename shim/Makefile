@@ -51,7 +51,7 @@ CMDLINE   ?=
 OS_VER    ?= 15.0.0
 OS_PATCH  ?= 2035-06
 
-.PHONY: all clean qemu-run qemu-tk tk check FORCE
+.PHONY: gptwrite gptrestore all clean qemu-run qemu-tk tk check FORCE
 
 ifeq ($(BOARD),qemu)
 all: $(OUT)/Image
@@ -95,6 +95,26 @@ tk: $(OUT)/marble-shim-tk-v4.img
 $(OUT)/marble-shim-tk-v4.img: $(OUT)/Image $(OUT)/tk-payload.bin ../tools/mkbootimg_shim.py FORCE
 	$(PYTHON) -I ../tools/mkbootimg_shim.py --header-version 4 --kernel $(OUT)/Image \
 		--ramdisk $(OUT)/tk-payload.bin --cmdline "$(CMDLINE)" \
+		--os-version $(OS_VER) --os-patch-level $(OS_PATCH) -o $@
+
+# LUN-0 GPT replacement (docs/gpt-plan.md step 3). The initrd is a MARBLGPT blob
+# from tools/gpt_marble.py pack: the shim writes only if the disk holds GPT_FROM.
+#   make gptwrite     GPT_FROM (backup) -> GPT_TO (new layout)
+#   make gptrestore   GPT_TO -> GPT_FROM (undo)
+#   make gptwrite GPT_MODE=dry   every check, list the writes, write nothing
+# UFS write path check first: make CMDLINE="shim.usb=1 shim.writetest=cust"
+GPT_FROM ?= ../build-local/backup/lun0-gpt
+GPT_TO   ?= ../build-local/gpt-new
+GPT_MODE ?= yes
+gptwrite: $(OUT)/marble-shim-gptwrite-v4.img
+gptrestore: $(OUT)/marble-shim-gptrestore-v4.img
+$(OUT)/gptwrite.bin: ../tools/gpt_marble.py FORCE | $(OUT)
+	$(PYTHON) -I ../tools/gpt_marble.py pack $(GPT_FROM) $(GPT_TO) $@
+$(OUT)/gptrestore.bin: ../tools/gpt_marble.py FORCE | $(OUT)
+	$(PYTHON) -I ../tools/gpt_marble.py pack $(GPT_TO) $(GPT_FROM) $@
+$(OUT)/marble-shim-gpt%-v4.img: $(OUT)/Image $(OUT)/gpt%.bin ../tools/mkbootimg_shim.py FORCE
+	$(PYTHON) -I ../tools/mkbootimg_shim.py --header-version 4 --kernel $(OUT)/Image \
+		--ramdisk $(OUT)/gpt$*.bin --cmdline "shim.usb=1 shim.gptwrite=$(GPT_MODE)" \
 		--os-version $(OS_VER) --os-patch-level $(OS_PATCH) -o $@
 
 # Flat binary padded to image_size (= _end) so .bss and the stack are real zero bytes.

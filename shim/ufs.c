@@ -5,14 +5,19 @@
  * off (all memory is Device, so DMA is coherent without cache maintenance),
  * dumps the UFSHCI registers ABL left behind and, if the host is enabled and
  * the link is up, points the transfer request list at our own buffers and
- * issues only TEST UNIT READY, READ CAPACITY(10) and READ(10). There is no
- * SCSI WRITE (or any other data-out command) in this file. The register
+ * issues only TEST UNIT READY, READ CAPACITY(10) and READ(10). The register
  * writes below (UTRLRSR, UTRLBA, doorbell) are controller state, which
  * Android's driver resets on the next boot anyway.
  *
  * marble additions: capacity of every LUN (Qualcomm splits the device into
  * several LUNs; sda = LUN 0 has userdata), UFSHCI version and the 64-bit
  * addressing capability the XNU driver needs for DMA above 4 GiB.
+ *
+ * Writes: WRITE(10) exists for exactly two guarded paths at the end of this
+ * file, both off unless asked for on the command line: shim.writetest=NAME
+ * (rewrite one block of a partition and put it back) and shim.gptwrite=yes
+ * (replace LUN 0's GPT with the one packed in the initrd, docs/gpt-plan.md).
+ * Nothing else issues a data-out command.
  *
  * Register layout and descriptor formats: JEDEC UFSHCI (JESD223).
  */
@@ -111,16 +116,16 @@ static uint32_t le32p(const volatile uint8_t *p)
 	return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
 }
 
-/* One SCSI command (data-in or none) in slot 0. 0 = success, else the failing stage. */
-static uint32_t scsi(uint8_t lun, const uint8_t *cdb, unsigned cdb_len, void *buf, uint32_t len,
-    uint32_t *ocs_out, uint32_t *status_out)
+/* One SCSI command in slot 0: data-in, data-out (out = 1) or none. 0 = success, else the failing stage. */
+static uint32_t scsi_xfer(uint8_t lun, const uint8_t *cdb, unsigned cdb_len, void *buf, uint32_t len,
+    int out, uint32_t *ocs_out, uint32_t *status_out)
 {
 	static uint8_t tag;
 
 	zero(&utrl[0], sizeof(utrl[0]));
 	zero(&ucd, sizeof(ucd));
 	ucd.cmd[0] = 0x01;			/* transaction type: COMMAND */
-	ucd.cmd[1] = len ? 0x40 : 0x00;		/* flags: R (data in) */
+	ucd.cmd[1] = !len ? 0x00 : out ? 0x20 : 0x40;	/* flags: W (data out) / R (data in) */
 	ucd.cmd[2] = lun;
 	ucd.cmd[3] = ++tag;
 	ucd.cmd[12] = len >> 24;
@@ -131,7 +136,8 @@ static uint32_t scsi(uint8_t lun, const uint8_t *cdb, unsigned cdb_len, void *bu
 		ucd.cmd[16 + i] = cdb[i];
 
 	uintptr_t ucd_pa = (uintptr_t)&ucd;
-	utrl[0].dw0 = (1u << 28) | ((len ? 2u : 0u) << 25) | (1u << 24);	/* UFS storage, device->host */
+	/* UFS storage; data direction 1 = host->device, 2 = device->host */
+	utrl[0].dw0 = (1u << 28) | ((!len ? 0u : out ? 1u : 2u) << 25) | (1u << 24);
 	utrl[0].dw2 = 0x0f;			/* OCS: invalid until the host writes it */
 	utrl[0].ucdba = (uint32_t)ucd_pa;
 	utrl[0].ucdbau = (uint32_t)(ucd_pa >> 32);
@@ -168,6 +174,12 @@ static uint32_t scsi(uint8_t lun, const uint8_t *cdb, unsigned cdb_len, void *bu
 	if (ucd.resp[0] != 0x21)		/* RESPONSE UPIU */
 		return 3;
 	return *status_out ? 4 : 0;
+}
+
+static uint32_t scsi(uint8_t lun, const uint8_t *cdb, unsigned cdb_len, void *buf, uint32_t len,
+    uint32_t *ocs_out, uint32_t *status_out)
+{
+	return scsi_xfer(lun, cdb, cdb_len, buf, len, 0, ocs_out, status_out);
 }
 
 static uint32_t read_blocks(uint8_t lun, uint32_t lba, uint32_t count, void *buf)
@@ -446,5 +458,282 @@ void page_ufs(void)
 void ufs_dump(const char *name)
 {
 	(void)name;
+}
+#endif
+
+/* ======================================================================
+ * Guarded writes (see the header comment). Both paths read what they are
+ * about to change first, write, SYNCHRONIZE CACHE, then read back.
+ * ====================================================================== */
+
+#ifdef UFS_BASE
+static uint32_t write_block(uint8_t lun, uint32_t lba, const void *buf)
+{
+	uint8_t cdb[10] = { 0x2a, 0, lba >> 24, lba >> 16, lba >> 8, lba, 0, 0, 1, 0 };	/* WRITE(10), 1 block */
+	uint32_t ocs, st;
+
+	return scsi_xfer(lun, cdb, sizeof(cdb), (void *)buf, BLOCK, 1, &ocs, &st);
+}
+
+static uint32_t sync_cache(uint8_t lun)
+{
+	uint8_t cdb[10] = { 0x35, 0, 0, 0, 0, 0, 0, 0, 0, 0 };	/* SYNCHRONIZE CACHE(10), whole LUN */
+	uint32_t ocs, st;
+
+	return scsi(lun, cdb, sizeof(cdb), 0, 0, &ocs, &st);
+}
+
+static int same(const volatile uint8_t *a, const volatile uint8_t *b, uint32_t n)
+{
+	for (uint32_t i = 0; i < n; i++)
+		if (a[i] != b[i])
+			return 0;
+	return 1;
+}
+
+static void copy(volatile uint8_t *d, const volatile uint8_t *s, uint32_t n)
+{
+	for (uint32_t i = 0; i < n; i++)
+		d[i] = s[i];
+}
+
+static int ufs_ready_for_write(void)
+{
+	page_ufs();
+	if (!ufs_ready || !usb_configured()) {
+		con_color(C_RED);
+		con_printf("WRITE: %s, NOTHING WRITTEN", !ufs_ready ? "UFS NOT READY" : "NO USB HOST");
+		return 0;
+	}
+	return 1;
+}
+
+/*
+ * shim.writetest=NAME: the write path on a harmless block. Takes the last
+ * block of LUN-0 partition NAME (on marble: cust, outside the 64 MiB test
+ * root), saves it, writes a pattern, reads it back, writes the saved data
+ * back and reads that back. The block ends as it started.
+ */
+static uint8_t wt_orig[BLOCK] __attribute__((aligned(4096)));
+static uint8_t wt_pat[BLOCK] __attribute__((aligned(4096)));
+
+void ufs_write_test(const char *name)
+{
+	uint64_t first, count;
+
+	if (!ufs_ready_for_write())
+		return;
+	stage = "ufs write test";
+	if (gpt_find(0, name, &first, &count)) {
+		con_printf("WRITE TEST: PARTITION %s NOT FOUND", name);
+		return;
+	}
+	uint32_t lba = (uint32_t)(first + count - 1);
+	con_printf("WRITE TEST: %s LAST BLOCK, LBA %u", name, lba);
+	if (read_blocks(0, lba, 1, wt_orig)) {
+		con_printf("WRITE TEST: READ FAILED, NOTHING WRITTEN");
+		return;
+	}
+	for (uint32_t i = 0; i < BLOCK; i++)
+		wt_pat[i] = (uint8_t)(i * 7 + 0x5a) ^ wt_orig[i];	/* differs from the original in every byte */
+	uint32_t rc1 = write_block(0, lba, wt_pat), rs1 = sync_cache(0);
+	uint32_t rr1 = read_blocks(0, lba, 1, data);
+	int ok1 = !rc1 && !rr1 && same(data, wt_pat, BLOCK);
+	con_printf("WRITE TEST: PATTERN WRITE RC %u SYNC RC %u READBACK %s", rc1, rs1, ok1 ? "MATCHES" : "DIFFERS");
+	uint32_t rc2 = write_block(0, lba, wt_orig), rs2 = sync_cache(0);
+	uint32_t rr2 = read_blocks(0, lba, 1, data);
+	int ok2 = !rc2 && !rr2 && same(data, wt_orig, BLOCK);
+	con_printf("WRITE TEST: RESTORE WRITE RC %u SYNC RC %u READBACK %s", rc2, rs2, ok2 ? "MATCHES" : "DIFFERS");
+	con_color(ok1 && ok2 ? C_GREEN : C_RED);
+	con_printf("WRITE TEST: %s", ok1 && ok2 ? "PASS (BLOCK RESTORED)" : "FAIL");
+}
+
+/*
+ * shim.gptwrite=yes: replace LUN 0's GPT with the one in the initrd blob
+ * built by tools/gpt_marble.py pack:
+ *
+ *   0  "MARBLGPT"  8  u32 version 1  12 u32 P (primary blocks, LBA 0..P-1)
+ *   16 u32 K (backup blocks)  20 u32 backup first LBA  24 u32 CRC32 of the
+ *   data  28 u32 0  32 data: expected primary, expected backup, new primary,
+ *   new backup (P + K + P + K blocks)
+ *
+ * It writes only if the disk holds exactly the expected bytes (or reports
+ * that the new GPT is already there), never LBA 0, only blocks inside the
+ * two GPT areas, and only blocks that change. Order: backup entries, backup
+ * header, check; primary entries, primary header, check. Some complete GPT
+ * stays valid at every point.
+ */
+#define GPT_MAX_BLOCKS	8
+static uint8_t gb[4 * GPT_MAX_BLOCKS * BLOCK] __attribute__((aligned(4096)));
+
+static uint32_t crc32(const volatile uint8_t *p, uint32_t n)
+{
+	uint32_t c = 0xffffffffu;
+
+	for (uint32_t i = 0; i < n; i++) {
+		c ^= p[i];
+		for (int k = 0; k < 8; k++)
+			c = (c >> 1) ^ (0xedb88320u & (0u - (c & 1)));
+	}
+	return ~c;
+}
+
+static int read_area(uint32_t lba, uint32_t blocks, volatile uint8_t *out)
+{
+	for (uint32_t i = 0; i < blocks; i++) {
+		if (read_blocks(0, lba + i, 1, data))
+			return -1;
+		copy(out + i * BLOCK, data, BLOCK);
+	}
+	return 0;
+}
+
+static int gpt_dry;	/* shim.gptwrite=dry: every check, then list the writes without doing them */
+
+/* Write the blocks of one area that differ from `cur`, header block last; then sync and verify. */
+static int write_area(const char *what, uint32_t lba0, uint32_t blocks, uint32_t hdr_index,
+    const volatile uint8_t *cur, const volatile uint8_t *want, uint32_t lo, uint32_t hi)
+{
+	uint32_t n = 0;
+
+	for (uint32_t pass = 0; pass < 2; pass++) {
+		for (uint32_t i = 0; i < blocks; i++) {
+			if ((i == hdr_index) != (pass == 1))
+				continue;
+			if (same(cur + i * BLOCK, want + i * BLOCK, BLOCK))
+				continue;
+			uint32_t lba = lba0 + i;
+			if (lba < lo || lba > hi || lba == 0) {
+				con_printf("GPT WRITE: LBA %u OUTSIDE %u..%u, STOP", lba, lo, hi);
+				return -1;
+			}
+			if (gpt_dry) {
+				con_printf("GPT DRY RUN: WOULD WRITE %s LBA %u (%s)", what, lba, i == hdr_index ? "HEADER" : "ENTRIES");
+				n++;
+				continue;
+			}
+			copy(wt_pat, want + i * BLOCK, BLOCK);
+			uint32_t rc = write_block(0, lba, wt_pat);
+			con_printf("GPT WRITE: %s LBA %u (%s) RC %u", what, lba, i == hdr_index ? "HEADER" : "ENTRIES", rc);
+			if (rc)
+				return -1;
+			n++;
+		}
+	}
+	if (gpt_dry)
+		return 0;
+	uint32_t rs = sync_cache(0);
+	for (uint32_t i = 0; i < blocks; i++) {
+		if (read_blocks(0, lba0 + i, 1, data) || !same(data, want + i * BLOCK, BLOCK)) {
+			con_printf("GPT WRITE: %s READBACK DIFFERS AT LBA %u", what, lba0 + i);
+			return -1;
+		}
+	}
+	con_printf("GPT WRITE: %s: %u BLOCKS WRITTEN, SYNC RC %u, READBACK MATCHES", what, n, rs);
+	return 0;
+}
+
+static uintptr_t gpt_blob_find(uintptr_t lo, uintptr_t hi)
+{
+	static const char m[8] = { 'M', 'A', 'R', 'B', 'L', 'G', 'P', 'T' };
+
+	for (uintptr_t a = lo; a + 32 <= hi; a++) {
+		int k = 0;
+		while (k < 8 && *(volatile uint8_t *)(a + k) == (uint8_t)m[k])
+			k++;
+		if (k == 8)
+			return a;
+	}
+	return 0;
+}
+
+void ufs_gpt_write(uintptr_t rd_lo, uintptr_t rd_hi, int dry)
+{
+	stage = "gpt write";
+	gpt_dry = dry;
+	if (dry)
+		con_printf("GPT DRY RUN: CHECKS ONLY, NO WRITE COMMAND WILL BE ISSUED");
+	uintptr_t b = gpt_blob_find(rd_lo, rd_hi);
+	if (!b) {
+		con_printf("GPT WRITE: NO MARBLGPT BLOB IN THE INITRD, NOTHING WRITTEN");
+		return;
+	}
+	const volatile uint8_t *h = (const volatile uint8_t *)b;
+	uint32_t ver = le32p(h + 8), P = le32p(h + 12), K = le32p(h + 16), bfirst = le32p(h + 20);
+	uint32_t want_crc = le32p(h + 24);
+	uint32_t len = 2 * (P + K) * BLOCK;
+	if (ver != 1 || P < 2 || K < 2 || P + K > 2 * GPT_MAX_BLOCKS || P > GPT_MAX_BLOCKS ||
+	    K > GPT_MAX_BLOCKS || b + 32 + len > rd_hi) {
+		con_printf("GPT WRITE: BAD BLOB HEADER (V%u P%u K%u), NOTHING WRITTEN", ver, P, K);
+		return;
+	}
+	if (crc32(h + 32, len) != want_crc) {
+		con_printf("GPT WRITE: BLOB CRC MISMATCH, NOTHING WRITTEN");
+		return;
+	}
+	volatile uint8_t *exp_p = gb, *exp_b = gb + P * BLOCK;
+	volatile uint8_t *new_p = gb + (P + K) * BLOCK, *new_b = new_p + P * BLOCK;
+	copy(gb, h + 32, len);
+	con_printf("GPT WRITE: BLOB OK: PRIMARY LBA 0..%u, BACKUP LBA %u..%u", P - 1, bfirst, bfirst + K - 1);
+
+	if (!ufs_ready_for_write())
+		return;
+	stage = "gpt write";
+	/* the disk must agree with the blob about where the GPT areas are */
+	if (read_blocks(0, 0, 2, data)) {
+		con_printf("GPT WRITE: LBA 0-1 READ FAILED, NOTHING WRITTEN");
+		return;
+	}
+	const volatile uint8_t *dh = data + BLOCK;
+	uint64_t alt = le64p(dh + 32), fu = le64p(dh + 40), lu = le64p(dh + 48);
+	if (fu != P || lu + 1 != bfirst || alt != bfirst + K - 1 ||
+	    !same(exp_p, new_p, BLOCK) /* LBA 0 never changes */ ||
+	    !same(new_p + BLOCK, (const volatile uint8_t *)"EFI PART", 8) ||
+	    !same(new_b + (K - 1) * BLOCK, (const volatile uint8_t *)"EFI PART", 8)) {
+		con_printf("GPT WRITE: LAYOUT CHECK FAILED (FU %lu LU %lu ALT %lu), NOTHING WRITTEN", fu, lu, alt);
+		return;
+	}
+	static uint8_t cur_p[GPT_MAX_BLOCKS * BLOCK] __attribute__((aligned(4096)));
+	static uint8_t cur_b[GPT_MAX_BLOCKS * BLOCK] __attribute__((aligned(4096)));
+	if (read_area(0, P, cur_p) || read_area(bfirst, K, cur_b)) {
+		con_printf("GPT WRITE: READING THE CURRENT GPT FAILED, NOTHING WRITTEN");
+		return;
+	}
+	if (same(cur_p, new_p, P * BLOCK) && same(cur_b, new_b, K * BLOCK)) {
+		con_color(C_GREEN);
+		con_printf("GPT WRITE: THE NEW GPT IS ALREADY ON THE DISK, NOTHING WRITTEN");
+		return;
+	}
+	if (!same(cur_p, exp_p, P * BLOCK) || !same(cur_b, exp_b, K * BLOCK)) {
+		con_color(C_RED);
+		con_printf("GPT WRITE: DISK DOES NOT MATCH THE EXPECTED GPT (PRIMARY %s, BACKUP %s), NOTHING WRITTEN",
+			   same(cur_p, exp_p, P * BLOCK) ? "SAME" : "DIFFERENT", same(cur_b, exp_b, K * BLOCK) ? "SAME" : "DIFFERENT");
+		return;
+	}
+	con_printf("GPT WRITE: DISK MATCHES THE EXPECTED GPT, %s", dry ? "LISTING THE WRITES" : "WRITING");
+	if (write_area("BACKUP", bfirst, K, K - 1, cur_b, new_b, bfirst, bfirst + K - 1)) {
+		con_color(C_RED);
+		con_printf("GPT WRITE: STOPPED IN THE BACKUP GPT; PRIMARY UNTOUCHED (STILL THE OLD GPT)");
+		return;
+	}
+	if (write_area("PRIMARY", 0, P, 1, cur_p, new_p, 1, P - 1)) {
+		con_color(C_RED);
+		con_printf("GPT WRITE: STOPPED IN THE PRIMARY GPT; BACKUP ALREADY HOLDS THE NEW GPT");
+		return;
+	}
+	con_color(C_GREEN);
+	con_printf(dry ? "GPT DRY RUN: ALL CHECKS PASSED, NOTHING WRITTEN" : "GPT WRITE: DONE, BOTH COPIES HOLD THE NEW GPT");
+}
+#else
+void ufs_write_test(const char *name)
+{
+	(void)name;
+}
+
+void ufs_gpt_write(uintptr_t rd_lo, uintptr_t rd_hi, int dry)
+{
+	(void)rd_lo;
+	(void)rd_hi;
+	(void)dry;
 }
 #endif

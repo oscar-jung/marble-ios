@@ -62,6 +62,18 @@
 - 이어서 `fastboot -w` (userdata + metadata 초기화) → Android 첫 부팅 = 공장 초기화 상태
 - 확인: Android 정상 부팅, `adb shell df /data` ≈ 197 GiB, `lpdump` 이상 없음. fastboot `getvar partition-size:ios` = 32 GiB
 
+**shim 코드 (2026-11-22, 작성만, 폰에서는 아직 실행 안 함):** `shim/ufs.c` 끝부분
+- `WRITE(10)`과 `SYNCHRONIZE CACHE(10)` 추가. 쓰기 경로는 아래 두 개뿐이고, cmdline으로 켜야만 동작
+- `shim.writetest=cust`: cust 마지막 블록(64 MiB 시험 루트 밖)을 읽어 두고 → 패턴 쓰기 → 다시 읽어 비교 → 원래 내용 쓰기 → 다시 읽어 비교. 끝나면 블록은 원래 그대로
+- `shim.gptwrite=yes|dry` + initrd의 MARBLGPT blob (`tools/gpt_marble.py pack FROM TO`): blob CRC 확인 → 디스크 헤더의 first/last usable·alt가 blob과 일치하는지 → **현재 디스크 GPT가 FROM과 바이트 단위로 같을 때만** 진행 (이미 TO면 "already", 다르면 거부) → 바뀌는 블록만, backup 엔트리 → backup 헤더 → sync → 읽어 비교 → primary 엔트리 → primary 헤더 → sync → 읽어 비교. LBA 0과 GPT 영역 밖은 코드에서 막음. `dry`는 모든 검사 후 쓸 블록 목록만 출력
+- 이미지: `make gptwrite GPT_MODE=dry`, `make gptwrite`, `make gptrestore` (TO → FROM, 되돌리기)
+
+**실행 순서 (각각 확인 후):**
+1. `make CMDLINE="shim.usb=1 shim.writetest=cust"`: UFS 쓰기 경로 시험 (cust 한 블록, 원복됨)
+2. `make gptwrite GPT_MODE=dry`: 읽기만. 예상 출력 = backup LBA 61,880,315(엔트리)·61,880,319(헤더), primary LBA 2(엔트리)·1(헤더) "WOULD WRITE"
+3. Android 데이터 백업 (사용자)
+4. `make gptwrite` → 결과 확인 → `fastboot -w` → Android 첫 부팅
+
 ### 4. iOS 파티션 채우기 (이후 작업)
 - Mac에서 HFS+ 이미지 생성 → IPSW 루트 + Cryptex 내용을 `ditto --hfsCompression`으로 복사 (압축 유지) → Android sparse 이미지로 변환해 `fastboot flash ios` (ABL이 새 GPT를 읽은 뒤)
 - 그 전에 XNU 쪽에서 HFS 쓰기 가능 여부(현재 read-only 마운트) 결정

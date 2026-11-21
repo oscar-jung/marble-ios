@@ -52,7 +52,9 @@ int usb_send(const void *buf, uint32_t len);
 
 /* ufs.c: page 6, read-only UFS probe */
 void page_ufs(void);
-void ufs_dump(const char *name);	/* stream a LUN-0 partition over USB (read only) */
+void ufs_dump(const char *name);
+void ufs_write_test(const char *name);	/* shim.writetest=NAME: rewrite one block, restore it */
+void ufs_gpt_write(uintptr_t rd_lo, uintptr_t rd_hi, int dry);	/* shim.gptwrite=yes|dry: guarded GPT replace */	/* stream a LUN-0 partition over USB (read only) */
 
 /* loader.c */
 struct fb;

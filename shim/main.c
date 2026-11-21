@@ -26,6 +26,11 @@
  *   shim.fault=1   take a data abort after page 0 (tests the panic screen)
  *   shim.usb=1     start the USB log channel first (tools/usblog.py on the
  *                  host); everything printed is also sent over USB
+ *   shim.writetest=NAME with shim.usb=1: rewrite the last block of LUN-0
+ *                  partition NAME with a pattern, then restore it (UFS write path check)
+ *   shim.gptwrite=yes with shim.usb=1 and a MARBLGPT blob as the initrd:
+ *                  replace LUN 0's GPT (guarded, docs/gpt-plan.md); =dry runs
+ *                  every check and lists the writes without issuing them
  *   shim.dump=NAME with shim.usb=1: stream LUN-0 partition NAME to the host
  *                  (tools/usbdump.py), read only, then hold
  * The older m0.* spellings are accepted too.
@@ -460,6 +465,23 @@ void shim_main(uintptr_t fdt, uint64_t el, uintptr_t image_base)
 	}
 
 	int only = arg_digit("shim.page=");
+	char wt_name[24];
+	if (arg_word("shim.writetest=", wt_name, sizeof(wt_name))) {
+		page_begin(6, "UFS WRITE TEST", 3);
+		ufs_write_test(wt_name);
+		finish(1);
+	}
+	int gpt_yes = arg_flag("shim.gptwrite=yes"), gpt_dry = arg_flag("shim.gptwrite=dry");
+	if (gpt_yes || gpt_dry) {
+		uint64_t lo = 0, hi = 0;
+		page_begin(6, gpt_dry ? "GPT WRITE (DRY RUN)" : "GPT WRITE", 3);
+		if (fdt_prop_u64(fdt, "chosen", "linux,initrd-start", &lo) &&
+		    fdt_prop_u64(fdt, "chosen", "linux,initrd-end", &hi) && hi > lo)
+			ufs_gpt_write((uintptr_t)lo, (uintptr_t)hi, gpt_dry);
+		else
+			con_printf("GPT WRITE: NO INITRD, NOTHING WRITTEN");
+		finish(1);
+	}
 	char dump_name[24];
 	if (arg_word("shim.dump=", dump_name, sizeof(dump_name))) {
 		page_begin(6, "UFS DUMP", 3);

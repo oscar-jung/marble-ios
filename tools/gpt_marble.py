@@ -6,6 +6,10 @@
                                     SRC = build-local/backup/lun0-gpt,
                                     OUT = build-local/gpt-new: userdata ends
                                     at USERDATA_LAST, new "ios" after it
+  tools/gpt_marble.py pack FROM TO OUT.bin
+                                    MARBLGPT blob for the shim (shim.gptwrite=yes):
+                                    the disk must hold FROM, the shim writes TO.
+                                    Restore = pack with FROM and TO swapped.
 
 DIR holds gpt-primary.bin (LBA 0 .. first usable - 1) and gpt-backup.bin
 (last usable + 1 .. backup header). Blocks are 4,096 bytes. Checks both
@@ -182,6 +186,26 @@ def build(src, out):
             print(f"  +{o:#07x} {n:3}: {bytes(old[o:o + n]).hex()[:32]} -> {bytes(data[o:o + n]).hex()[:32]}")
 
 
+def pack(src, dst, out):
+    """Blob layout: shim/ufs.c ufs_gpt_write()."""
+    sp, sb, shp, shb, sep, seb = load(src)
+    dp, db, dhp, dhb, dep, deb = load(dst)
+    for name, (h1, h2, e1, e2) in (("FROM", (shp, shb, sep, seb)), ("TO", (dhp, dhb, dep, deb))):
+        assert h1["crc_ok"] and h2["crc_ok"] and e1 == e2 and zlib.crc32(e1) == h1["ecrc"] == h2["ecrc"], \
+            f"{name} GPT does not verify"
+    assert len(sp) == len(dp) and len(sb) == len(db), "GPT areas differ in size"
+    assert (shp["first_usable"], shp["last_usable"], shp["alt"]) == (dhp["first_usable"], dhp["last_usable"], dhp["alt"])
+    assert sp[:BLOCK] == dp[:BLOCK], "LBA 0 (protective MBR) must not change"
+    P, K = len(sp) // BLOCK, len(sb) // BLOCK
+    assert P == shp["first_usable"] and shp["last_usable"] + K == shp["alt"]
+    data = sp + sb + dp + db
+    hdr = struct.pack("<8sIIIIII", b"MARBLGPT", 1, P, K, shp["last_usable"] + 1, zlib.crc32(data), 0)
+    open(out, "wb").write(hdr + data)
+    print(f"{out}: {len(hdr) + len(data)} bytes, P {P} K {K} backup LBA {shp['last_usable'] + 1}, "
+          f"FROM {os.path.basename(os.path.normpath(src))} entry crc {shp['ecrc']:08x} -> "
+          f"TO {os.path.basename(os.path.normpath(dst))} entry crc {dhp['ecrc']:08x}")
+
+
 def main() -> None:
     backup = os.path.join(ROOT, "build-local", "backup", "lun0-gpt")
     if len(sys.argv) >= 2 and sys.argv[1] == "show":
@@ -189,6 +213,8 @@ def main() -> None:
     elif len(sys.argv) >= 2 and sys.argv[1] == "build":
         build(sys.argv[2] if len(sys.argv) > 2 else backup,
               sys.argv[3] if len(sys.argv) > 3 else os.path.join(ROOT, "build-local", "gpt-new"))
+    elif len(sys.argv) == 5 and sys.argv[1] == "pack":
+        pack(sys.argv[2], sys.argv[3], sys.argv[4])
     else:
         sys.exit(__doc__)
 
