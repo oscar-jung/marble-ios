@@ -573,5 +573,13 @@ ios-sweet 패치를 적용한 트리(`xnu-8796.141.3` + 0001–0081 + 1000)를 �
 - `tools/usbshell.py`: 터미널 raw 모드로 키 입력 전송, 출력 표시 (Ctrl-] 종료). `--run CMD`로 스크립트 실행
 - 폰 (램디스크 루트 `make xnu XNU_RAMDISK=../userland/out/msh`): `help`, `ls /dev`, `mounts` (mockfs /, devfs /dev), `uname`, `sysctl hw.ncpu` = 8 모두 USB로 왕복
 - `reboot` 1차: "MACH Reboot"에서 멈춤 (marble엔 SoC 리셋 드라이버 없음) → 1009: PSCI SYSTEM_RESET 폴백 → Android 48초 만에 복귀
-- `tools/mkroot.sh INIT`: HFS+ 시험 루트 생성 (`make -C userland root`는 msh를 launchd로). cust 재플래시는 아직 안 함
+- `tools/mkroot.sh INIT`: HFS+ 시험 루트 생성 (`make -C userland root`는 msh를 launchd로)
+
+### 2026-11-21 — msh 루트를 cust에 플래시, UFS HFS 루트에서 USB 셸 ✅ (patch 1010, `build-local/logs/msh-ufs-2.log`)
+
+- `fastboot flash cust root.img` (64 MiB, sha256 742ea269…): cust 앞 64 MiB만 바뀜. 원본은 `build-local/backup/cust-original.img`
+- `make xnu-ufs` 부팅 → msh가 PID 1: `mounts` = `root_device on / (hfs, 64 MiB, 62 MiB free)`, `ls /` (dev, sbin, HFS+ private), `cd`/`pwd` 정상 (`marble:/sbin#`), `mkdir /tmp` → EROFS (읽기 전용 마운트)
+- `hd /dev/rufsroot0` 1차: 패닉 → `symbolize.py`로 바로 원인 확인: `memcpy` ← `sweet_ufs_strategy (sweet_ufs.c:460)` ← `physio` ← `read`. raw 장치 버퍼가 사용자 주소인데 커널 memcpy → 1010 (copyout/copyin)
+- 2차: `0x400`에 HFS+ 볼륨 헤더 `H+`, `0x4000000`(64 MiB 뒤)은 원래 cust 데이터. `reboot` → Android 48초 복귀
+- 이제 폰 디버깅 사이클: 빌드 → `phone-run.sh` → `usbshell.py` (명령/로그) → 패닉 시 `symbolize.py` → `reboot`. 사진 불필요
 

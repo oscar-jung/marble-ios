@@ -1,0 +1,43 @@
+diff --git a/bsd/dev/sweet_ufs.c b/bsd/dev/sweet_ufs.c
+index 30519fd..1fc09b5 100644
+--- a/bsd/dev/sweet_ufs.c
++++ b/bsd/dev/sweet_ufs.c
+@@ -428,6 +428,13 @@ sweet_ufs_strategy(buf_t bp)
+ 	uint64_t part_bytes = su.nblocks * UFS_BLOCK;
+ 
+ 	bool rd = buf_flags(bp) & B_READ;
++	/*
++	 * Raw device I/O (physio, /dev/rufsroot0): the buffer is the caller's
++	 * user memory, and this driver runs synchronously in the caller's
++	 * thread, so copy with copyout/copyin. A kernel memcpy to the user
++	 * address took a data abort (marble, msh "hd /dev/rufsroot0").
++	 */
++	bool user = buf_flags(bp) & B_PHYS;
+ 
+ 	buf_setresid(bp, count);
+ 	if (!rd && !su.writable) {
+@@ -456,7 +463,9 @@ sweet_ufs_strategy(buf_t bp)
+ 		void *bounce = (void *)(su.dma + DMA_BOUNCE);
+ 		if (rd) {
+ 			error = ufs_read_blocks(su.first_block + lba, blocks);
+-			if (!error) {
++			if (!error && user) {
++				error = copyout((const char *)bounce + skip, (user_addr_t)(uintptr_t)(vaddr + done), want);
++			} else if (!error) {
+ 				memcpy(vaddr + done, (const char *)bounce + skip, want);
+ 			}
+ 		} else {
+@@ -464,8 +473,12 @@ sweet_ufs_strategy(buf_t bp)
+ 			if (skip || (want % UFS_BLOCK)) {
+ 				error = ufs_read_blocks(su.first_block + lba, blocks);
+ 			}
+-			if (!error) {
++			if (!error && user) {
++				error = copyin((user_addr_t)(uintptr_t)(vaddr + done), (char *)bounce + skip, want);
++			} else if (!error) {
+ 				memcpy((char *)bounce + skip, vaddr + done, want);
++			}
++			if (!error) {
+ 				error = ufs_write_blocks(su.first_block + lba, blocks);
+ 			}
+ 		}
