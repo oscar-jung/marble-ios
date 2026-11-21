@@ -30,7 +30,8 @@ IOServiceMatching("IOAcceleratorES")         Metal, QuartzCore, OpenGLES, Sprite
 
 각 단계는 USB 로그/USB 셸로 독립 검증 가능하게 자름. 위험이 큰 것부터 앞에 둠.
 
-### G0. 소프트웨어 화면 확인 (작음, 바로)
+### G0. 소프트웨어 화면 확인 ✅ 2026-11-22
+- **결과: 폰에 iOS 잠금 화면 표시됨** (CA 소프트웨어 렌더러 → SWEET FB, `ios-launchd.img`)
 - 지금 이미지로 부팅 → 폰 화면에 SpringBoard(잠금 화면 등)가 보이는지 확인. 안 보이면 marble 패널 경로(스플래시 FB stride 4320, DSC video 모드, 1125x2436 → 1080x2400 크롭) 점검
 - `sweetfb_hz` 기본 10 Hz. 이게 GPU 작업 전 기준선(fps, CPU 사용)
 - 목적: GPU 작업 중에도 항상 돌아갈 수 있는 화면 확보
