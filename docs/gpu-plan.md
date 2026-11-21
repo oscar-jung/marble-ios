@@ -1,0 +1,94 @@
+# GPU 경로 계획 — Adreno 725 → iOS `IOAcceleratorES` / Metal
+
+2026-11-22. iOS 16.7.16 (20H392) 기준. 근거 로그: `build-local/logs/launchd-1.log`.
+
+## 0. 지금 상태 (측정)
+
+- Apple launchd → SpringBoard·backboardd 실행 중
+- backboardd가 `IOAcceleratorES` 서비스를 수백 번 찾음 → 0개. 그래도 **CA 소프트웨어 렌더러로 계속 진행**:
+  - `SWEET SURF: create id 2/3 1125x2436 BGRA` (IOSurface 2개, 더블 버퍼)
+  - `SWEET FB: display on`, `swap 2..5 layer 0 surface 2/3` → ios-sweet의 가짜 IOMFB(`AppleCLCD`, `sweet,display` 노드, 스플래시 FB `0xB8000000`)로 출력
+  - 즉 **GPU 없이도 화면은 나올 수 있음** (ios-sweet가 SM7150에서 GPU 없이 SpringBoard를 띄운 방식). 폰 화면 실제 표시 여부는 아직 눈으로 확인 안 함
+- QuartzCore 안에 CPU 렌더러 존재 (`"CoreAnimation: Software renderer! Simulating crash!"`, `"... too large for software renderer"`)
+
+## 1. iOS가 GPU를 찾는 방식 (dyld 캐시 문자열로 확인)
+
+```
+IOServiceMatching("IOAcceleratorES")         Metal, QuartzCore, OpenGLES, SpriteKit, SceneKit, IOGPU ...
+  → IORegistryEntryCreateCFProperty(acc, "MetalPluginName")   Metal, IOGPU
+  → /System/Library/Extensions/<MetalPluginName>.bundle        (실기기: AGXMetalA11.bundle)
+  → bundle의 principal class → MTLDevice
+```
+
+- iPhone X 루트에는 `AGXMetalA11.bundle`(Apple GPU 전용 드라이버)와 `AppleMetalGLRenderer.bundle`(GLES-on-Metal)이 있음. iOS 16 QuartzCore는 Metal 경로만 씀 (GLES 렌더 경로 없음)
+- 그래서 우리가 만들 것은 정확히 두 개:
+  1. **커널**: `IOAcceleratorES` 클래스(또는 그 하위 클래스) 서비스 + `MetalPluginName = "MarbleMetal"` + 우리 user client
+  2. **유저**: `/System/Library/Extensions/MarbleMetal.bundle` — MTLDevice 구현, 커널 user client로 Adreno에 명령 제출
+- AGX 명령/셰이더를 Adreno로 번역하는 방식(AGXMetalA11을 그대로 쓰는 방식)은 하지 않음: AGX ISA·명령 포맷 비공개, 번역 비용이 Metal 직접 구현보다 큼
+
+## 2. 단계
+
+각 단계는 USB 로그/USB 셸로 독립 검증 가능하게 자름. 위험이 큰 것부터 앞에 둠.
+
+### G0. 소프트웨어 화면 확인 (작음, 바로)
+- 지금 이미지로 부팅 → 폰 화면에 SpringBoard(잠금 화면 등)가 보이는지 확인. 안 보이면 marble 패널 경로(스플래시 FB stride 4320, DSC video 모드, 1125x2436 → 1080x2400 크롭) 점검
+- `sweetfb_hz` 기본 10 Hz. 이게 GPU 작업 전 기준선(fps, CPU 사용)
+- 목적: GPU 작업 중에도 항상 돌아갈 수 있는 화면 확보
+
+### G1. 커널 Adreno 기동 (큼, 핵심 위험)
+레퍼런스: Linux `drivers/gpu/drm/msm/adreno/a6xx_gpu.c`·`a6xx_gmu.c`·`a7xx` 경로(A730 = 같은 gen1 계열), downstream kgsl(`gen7_*`), UniXNU A740 드라이버
+1. 전원: GPU_CC GDSC(cx/gx), gpucc 클럭, RPMh 투표(GFX/MX 레일) — USB 때 GCC를 직접 만진 방식과 같은 방법
+2. 펌웨어: SQE(`a730_sqe.fw` 계열), GMU(`gmu_gen70000.bin` 계열), zap 셰이더 (`a725_zap.mdt/.b0x` 추정). **파일명은 Android `/vendor/firmware`와 dmesg로 확인 필요** (inventory §12-4, 아직 미실행). 펌웨어는 재배포 불가 → `build-local/`에만, 셸 페이로드에 실어 전달
+3. **zap 셰이더 = SCM PAS 호출** (`qcom_scm_pas_init_image/mem_setup/auth_and_reset`, TZ SMC). 이게 안 되면 CP가 보안 모드를 못 벗어남 → 이 단계에서 가장 먼저 시험 (PSCI SMC는 이미 동작)
+4. GMU 부팅 → HFI 큐 → GX 켜기 → CP 시작 → 링버퍼에 `CP_NOP` + `CP_MEM_WRITE`(scratch) → 메모리 값으로 성공 판정
+5. SMMU: 첫 버전은 GPU 컨텍스트 하나 + 전역 페이지 테이블 (프로세스별 TTBR 전환은 나중). Gunyah 하이퍼바이저가 stage-2를 쥐고 있음 → stage-1만 프로그래밍
+- 완료 기준: 커널 로그 `MARBLE GPU: CP scratch 0xDEADBEEF` + 펜스 인터럽트 수신
+
+### G2. 유저 클라이언트 + Mesa freedreno 백엔드 (중간)
+- `MarbleGPUUserClient`: kgsl 비슷한 최소 ABI — BO 할당/매핑(GPU VA + 유저 VA), IOSurface → BO 가져오기(같은 물리 페이지), 명령 제출(IB 목록), 펜스 대기
+- Mesa freedreno 드라이버에는 msm(drm)/kgsl/virtio 백엔드가 있음 → kgsl 백엔드를 본떠 **IOKit 백엔드** 추가. 명령 스트림 생성(fd_ringbuffer, a7xx 레지스터 DB)은 Mesa 것을 그대로 사용
+- 시험 프로그램(msh `run`): BO를 GPU blit/clear로 채우고 CPU로 읽어 확인 → IOSurface에 clear해서 화면에 보이기
+- 완료 기준: GPU가 그린 사각형이 SWEET FB 화면에 보임
+
+### G3. MarbleMetal 프로브 번들 (작음, G1과 병행 가능)
+- 커널에 GPU 없이도 `IOAcceleratorES` 서비스만 등록(`MetalPluginName=MarbleMetal`) → 번들이 로드되는지, Metal이 어떤 생성자/프로퍼티를 요구하는지 확인
+- 번들의 MTLDevice/큐/버퍼/텍스처/파이프라인 객체는 모든 메시지를 USB 로그에 기록하는 스텁 → **QuartzCore가 실제로 쓰는 Metal API 목록과 셰이더 목록 측정**
+- 먼저 확인할 위험: backboardd에 ad-hoc 서명 번들 로드 (라이브러리 검증). ios-sweet AMFI 대체(0025/0035/0036)로 될 가능성이 높지만 미검증
+- 실패 시 CA는 다시 소프트웨어 렌더러로 돌아가는지도 확인 (G0 화면 유지가 조건)
+
+### G4. 셰이더 컴파일러: AIR → Adreno (가장 큼)
+- Metal 셰이더는 metallib 안의 **AIR (Apple LLVM 비트코드)**. 실기기는 MTLCompilerService가 AIR → GPU 바이너리로 컴파일
+- 경로: AIR(LLVM IR) → 우리 변환기 → **NIR** → Mesa `ir3` → Adreno a7xx 바이너리
+  - 후보 A: AIR → SPIR-V (LLVM 기반 변환) → Mesa `spirv_to_nir`
+  - 후보 B: AIR → NIR 직접 (llvm 비트코드 리더 + air.* 인트린식 매핑)
+  - 첫 목표는 G3에서 측정한 QuartzCore 셰이더 집합만 (범용 Metal 아님)
+- 빌드: 호스트(Mac)에서 미리 컴파일해 캐시로 넣는 방식부터 → 기기 내 컴파일은 나중
+
+### G5. QuartzCore 렌더링을 MarbleMetal로 (큼)
+- G3 측정 목록대로 MTLDevice/CommandQueue/RenderCommandEncoder/BlitCommandEncoder/Texture(IOSurface 기반)/Buffer/Fence 구현 → Mesa freedreno(G2)로 실행
+- 완료 기준: backboardd가 `IOAcceleratorES` 1개를 찾고, SpringBoard가 GPU로 합성되어 표시. 소프트웨어 대비 fps·CPU 측정
+- 이후: 앱용 Metal 범위 확대, 17/26 단계에서 Metal ABI 변화 추적
+
+## 3. 순서와 병행
+
+```
+G0 ─┬─ G1 (커널 Adreno) ── G2 (user client + Mesa) ──┐
+    └─ G3 (프로브 번들) ── G4 (AIR→NIR→ir3) ─────────┴─ G5 (CA on GPU)
+```
+- G1과 G3은 서로 독립 → 동시에 진행 가능
+- 첫 작업 추천: **G0 확인 → G1-3(zap/SCM PAS) 시험**. zap이 막히면 전체 경로가 막히므로 가장 먼저 위험을 확인
+
+## 4. 미리 필요한 것 (사용자 쪽)
+
+- Android 부팅 상태에서 (루트 필요): GPU 펌웨어 파일명·dmesg (`kgsl|adreno|gmu|sqe|zap`), `/vendor/firmware`에서 해당 파일 복사 → `build-local/fw/`
+- 현재 폰이 Android 초기화 상태라 루트(Magisk)가 없으면, `/vendor`는 루트 없이도 읽힘 (`adb shell ls /vendor/firmware`, `adb pull`) — dmesg만 루트 필요
+
+## 5. 위험
+
+| 위험 | 영향 | 대응 |
+|---|---|---|
+| zap 셰이더 PAS 인증 실패 | GPU 전체 불가 | G1 맨 처음 시험. Linux 실패 경로(`SECVID_TRUST_CNTL`) 확인 |
+| GMU/RPMh 투표 없이 GX 레일 안 켜짐 | G1 지연 | RPMh TCS 쓰기 최소 구현 (cmd-db 파싱) |
+| 번들 라이브러리 검증 | G3 불가 | AMFI 대체 패치에 LV 우회 추가 |
+| QuartzCore가 Metal 고급 기능 요구 (tile memory 등 Apple GPU 전용) | G5 범위 증가 | G3 측정으로 조기 파악, 필요 시 MTLDevice가 기능 미지원 보고 |
+| AIR 비트코드 포맷 (Apple LLVM 버전) | G4 | 호스트 Xcode의 metal 도구체인 버전과 맞춰 파싱 |
