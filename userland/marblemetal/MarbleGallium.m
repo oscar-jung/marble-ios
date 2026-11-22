@@ -16,23 +16,14 @@
  *                       their shaders in the CA pack (tools/capack.py) by
  *                       label, else by (vertex, fragment) function names
  *
- * Encoders are still probes (R3c): what they record does not reach the GPU.
- * Everything else these classes do not implement falls to the probe stubs.
+ *   MarbleRenderEncoder state in a struct mg_state, applied to gallium per
+ *                       draw (tools/mesa-ios/marble/mgdraw.c, R3c)
+ *
+ * Blit encoders are still probes. Everything else these classes do not
+ * implement falls to the probe stubs.
  */
 
-void *mg_buffer_import(void *ptr, size_t size, uint64_t *iova);
-void *mg_texture_new(unsigned mtl_format, unsigned type, unsigned w, unsigned h, unsigned d, unsigned layers,
-                     unsigned levels, unsigned samples, int render_target);
-void *mg_texture_import(void *ptr, size_t size, unsigned mtl_format, unsigned w, unsigned h, unsigned stride);
-int mg_texture_upload(void *tex, unsigned level, unsigned slice, unsigned x, unsigned y, unsigned z, unsigned w,
-                      unsigned h, unsigned d, const void *bytes, unsigned stride, unsigned layer_stride);
-void mg_resource_free(void *res);
-void *mg_sampler_new(unsigned min, unsigned mag, unsigned mip, unsigned s, unsigned t, unsigned r, float lod_min,
-                     float lod_max, unsigned aniso, int normalized);
-void *mg_flush(void);
-int mg_fence_wait(void *fence, uint64_t timeout_ns);
-void mg_fence_free(void *fence);
-unsigned mg_format(unsigned mtl);
+#include "mgpu.h"
 
 #define MG_PAGE 16384UL
 
@@ -113,6 +104,7 @@ typedef struct {
 	unsigned long _plane;
 	id _buffer; /* backing MTLBuffer of a linear texture */
 	NSString *_label;
+	void *_view; /* sampler view, made on first use */
 }
 @end
 
@@ -150,6 +142,15 @@ typedef struct {
 	_label = [l copy];
 }
 - (void *)galliumResource { return _res; }
+- (void *)galliumView
+{
+	@synchronized(self) {
+		if (!_view && _res) {
+			_view = mg_view(_res);
+		}
+	}
+	return _view;
+}
 
 - (void)replaceRegion:(MGRegion)r mipmapLevel:(unsigned long)level slice:(unsigned long)slice
     withBytes:(const void *)bytes bytesPerRow:(unsigned long)bpr bytesPerImage:(unsigned long)bpi
@@ -168,6 +169,9 @@ typedef struct {
 }
 - (void)dealloc
 {
+	if (_view) {
+		mg_view_free(_view);
+	}
 	if (_res) {
 		mg_resource_free(_res);
 	}
@@ -241,6 +245,13 @@ new_iosurface_texture(MTLTextureDescriptor *d, IOSurfaceRef s, unsigned long pla
 	void *base = planes ? IOSurfaceGetBaseAddressOfPlane(s, plane) : IOSurfaceGetBaseAddress(s);
 	size_t stride = planes ? IOSurfaceGetBytesPerRowOfPlane(s, plane) : IOSurfaceGetBytesPerRow(s);
 	size_t h = planes ? IOSurfaceGetHeightOfPlane(s, plane) : IOSurfaceGetHeight(s);
+	if (!stride || !base) {
+		OSType pf = IOSurfaceGetPixelFormat(s);
+		lg("MarbleTexture: IOSurface %u '%c%c%c%c' %zux%zu planes %zu bpe %zu alloc %zu: no linear plane %lu", IOSurfaceGetID(s),
+		    (char)(pf >> 24), (char)(pf >> 16), (char)(pf >> 8), (char)pf, IOSurfaceGetWidth(s), IOSurfaceGetHeight(s),
+		    planes, IOSurfaceGetBytesPerElement(s), IOSurfaceGetAllocSize(s), plane);
+		return t;
+	}
 	texture_over(t, base, stride * h, stride);
 	return t;
 }
@@ -497,6 +508,7 @@ static NSDictionary *pack;       /* pipelines.json */
 static NSMutableDictionary *pack_by_functions; /* "vertex fragment" -> pipeline name */
 static NSMutableDictionary *pack_shaders;      /* pair -> @[vs cso, fs cso] as NSValue */
 static NSMutableSet *pack_vertex;              /* vertex function names */
+static NSMutableDictionary *pack_consts;       /* "p<N>.vs" -> module constant data */
 static NSString *const pack_dir = @"/System/Library/Extensions/MarbleMetal.bundle/capack";
 
 static void
@@ -509,6 +521,7 @@ pack_load(void)
 		pack_by_functions = [[NSMutableDictionary alloc] init];
 		pack_shaders = [[NSMutableDictionary alloc] init];
 		pack_vertex = [[NSMutableSet alloc] init];
+		pack_consts = [[NSMutableDictionary alloc] init];
 		for (NSString *name in pack) {
 			NSArray *f = pack[name][@"functions"];
 			if (f.count == 2) {
@@ -546,6 +559,9 @@ pack_compile(NSNumber *pair)
 	void *_vs, *_fs;
 	NSString *_label;
 	unsigned long _formats[8];
+	void *_mg;       /* mg_pipeline_new */
+	uint32_t _ubos[2], _dev[2];
+	NSData *_const[2];
 }
 @end
 
@@ -570,6 +586,52 @@ function_name(id f)
 	return nil;
 }
 
+/* MTLRenderPipelineDescriptor -> mg_pipeline_desc; the pack's vertex layout when the descriptor has none */
+static void *
+pipeline_gallium(MarblePipeline *p, MTLRenderPipelineDescriptor *d)
+{
+	struct mg_pipeline_desc pd;
+	memset(&pd, 0, sizeof(pd));
+	MTLVertexDescriptor *vd = d.vertexDescriptor;
+	BOOL have_vd = NO;
+	for (unsigned i = 0; vd && i < 31; i++) {          /* Metal: attribute index < 31 */
+		MTLVertexAttributeDescriptor *a = vd.attributes[i];
+		if (a.format) {
+			pd.attr[i] = (struct mg_attr){ (unsigned)a.format, (unsigned)a.offset, (unsigned)a.bufferIndex };
+			have_vd = YES;
+		}
+	}
+	for (unsigned i = 0; have_vd && i < MG_MAX_BUFFERS; i++) {
+		MTLVertexBufferLayoutDescriptor *l = vd.layouts[i];
+		pd.layout[i] = (struct mg_layout){ (unsigned)l.stride, (unsigned)l.stepFunction, (unsigned)l.stepRate };
+	}
+	if (!have_vd) {
+		for (NSDictionary *a in p->_entry[@"attributes"]) {
+			unsigned i = [a[@"index"] unsignedIntValue];
+			if (i < MG_MAX_ATTRIBS) {
+				pd.attr[i] = (struct mg_attr){ [a[@"format"] unsignedIntValue], [a[@"offset"] unsignedIntValue],
+					[a[@"buffer"] unsignedIntValue] };
+			}
+		}
+		for (NSDictionary *l in p->_entry[@"layouts"]) {
+			unsigned b = [l[@"buffer"] unsignedIntValue];
+			if (b < MG_MAX_BUFFERS) {
+				pd.layout[b] = (struct mg_layout){ [l[@"stride"] unsignedIntValue], [l[@"step_function"] unsignedIntValue], 1 };
+			}
+		}
+	}
+	for (unsigned i = 0; i < MG_MAX_RT; i++) {
+		MTLRenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[i];
+		if (!c.pixelFormat) {
+			continue;
+		}
+		pd.rt[i] = (struct mg_rt){ (unsigned)c.pixelFormat, c.blendingEnabled, (unsigned)c.sourceRGBBlendFactor,
+			(unsigned)c.destinationRGBBlendFactor, (unsigned)c.rgbBlendOperation, (unsigned)c.sourceAlphaBlendFactor,
+			(unsigned)c.destinationAlphaBlendFactor, (unsigned)c.alphaBlendOperation, (unsigned)c.writeMask };
+	}
+	return mg_pipeline_new(p->_vs, p->_fs, &pd);
+}
+
 static id
 new_pipeline(MTLRenderPipelineDescriptor *d)
 {
@@ -592,6 +654,22 @@ new_pipeline(MTLRenderPipelineDescriptor *d)
 		NSArray *s = pack_compile(p->_entry[@"pair"]);
 		p->_vs = [s[0] pointerValue];
 		p->_fs = [s[1] pointerValue];
+		const char *st[2] = { "vs", "fs" };
+		for (int i = 0; i < 2; i++) {
+			NSDictionary *b = p->_entry[i ? @"fs" : @"vs"];
+			p->_ubos[i] = [b[@"ubos"] unsignedIntValue];
+			p->_dev[i] = [b[@"device_buffers"] unsignedIntValue];
+			NSString *key = [NSString stringWithFormat:@"p%@.%s", p->_entry[@"pair"], st[i]];
+			@synchronized(pack_consts) {
+				NSData *c = pack_consts[key];
+				if (!c) {
+					c = [NSData dataWithContentsOfFile:[pack_dir stringByAppendingFormat:@"/%@.const", key]] ?: [NSData data];
+					pack_consts[key] = c;
+				}
+				p->_const[i] = c.length ? [c retain] : nil;
+			}
+		}
+		p->_mg = pipeline_gallium(p, d);
 	}
 	lg("pipeline %s: label %s, vertex %s, fragment %s, color0 %lu -> %s%s%s", name ? "found" : "NOT IN PACK",
 	    d.label.UTF8String ?: "-", vn.UTF8String ?: "-", fn.UTF8String ?: "-", p->_formats[0],
@@ -623,5 +701,255 @@ new_function(NSString *name, NSString *specialized)
 - (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d offset:(unsigned long)off bytesPerRow:(unsigned long)bpr
 {
 	return [self newLinearTextureWithDescriptor:d offset:off bytesPerRow:bpr bytesPerImage:bpr * d.height];
+}
+@end
+
+/* ---- render encoders (R3c) ---- */
+
+static volatile unsigned st_draws, st_skipped, st_passes, st_no_pipeline, st_no_target;
+
+@interface MarbleRenderEncoder : MarbleProbe {
+@public
+	struct mg_state *_s;
+	struct mg_pass _pass;
+	MarblePipeline *_pipeline;
+	NSMutableArray *_keep;       /* objects the recorded state points into */
+	id _cb;
+	NSString *_label;
+}
+@end
+
+static void
+encoder_buffer(MarbleRenderEncoder *e, int st, id buf, unsigned long off, unsigned long idx)
+{
+	if (idx >= MG_MAX_BUFFERS) {
+		return;
+	}
+	struct mg_binding *b = &e->_s->buf[st][idx];
+	memset(b, 0, sizeof(*b));
+	if ([buf isKindOfClass:[MarbleBuffer class]]) {
+		MarbleBuffer *m = buf;
+		[e->_keep addObject:m];
+		*b = (struct mg_binding){ m->_res, m->_iova, (unsigned)off, m->_ptr, (unsigned)(m->_len > off ? m->_len - off : 0) };
+	}
+}
+
+static void
+encoder_bytes(MarbleRenderEncoder *e, int st, const void *bytes, unsigned long len, unsigned long idx)
+{
+	if (idx >= MG_MAX_BUFFERS) {
+		return;
+	}
+	NSData *d = [NSData dataWithBytes:bytes length:len];
+	[e->_keep addObject:d];
+	e->_s->buf[st][idx] = (struct mg_binding){ NULL, 0, 0, d.bytes, (unsigned)len };
+}
+
+static void
+encoder_texture(MarbleRenderEncoder *e, int st, id tex, unsigned long idx)
+{
+	if (idx >= MG_MAX_TEXTURES) {
+		return;
+	}
+	void *v = NULL;
+	if ([tex isKindOfClass:[MarbleTexture class]]) {
+		[e->_keep addObject:tex];
+		v = [(MarbleTexture *)tex galliumView];
+	}
+	e->_s->view[st][idx] = v;
+}
+
+static void
+encoder_sampler(MarbleRenderEncoder *e, int st, id smp, unsigned long idx)
+{
+	if (idx >= MG_MAX_TEXTURES) {
+		return;
+	}
+	e->_s->smp[st][idx] = [smp isKindOfClass:[MarbleSampler class]] ? ((MarbleSampler *)smp)->_cso : NULL;
+	if (smp) {
+		[e->_keep addObject:smp];
+	}
+}
+
+@implementation MarbleRenderEncoder
++ (void)initialize
+{
+	add_protocol(self, "MTLRenderCommandEncoder");
+	add_protocol(self, "MTLRenderCommandEncoderSPI");
+}
+- (id)device { return the_device; }
+- (NSString *)label { return _label; }
+- (void)setLabel:(NSString *)l
+{
+	[_label release];
+	_label = [l copy];
+}
+- (void)setRenderPipelineState:(id)p
+{
+	_pipeline = [p isKindOfClass:[MarblePipeline class]] ? p : nil;
+	if (_pipeline) {
+		[_keep addObject:p];
+		_s->pipeline = _pipeline->_mg;
+		for (int i = 0; i < 2; i++) {
+			_s->ubos[i] = _pipeline->_ubos[i];
+			_s->dev[i] = _pipeline->_dev[i];
+			_s->cnst[i] = _pipeline->_const[i].bytes;
+			_s->cnst_size[i] = (unsigned)_pipeline->_const[i].length;
+		}
+	} else {
+		_s->pipeline = NULL;
+	}
+}
+- (void)setVertexBuffer:(id)b offset:(unsigned long)o atIndex:(unsigned long)i { encoder_buffer(self, MG_VS, b, o, i); }
+- (void)setFragmentBuffer:(id)b offset:(unsigned long)o atIndex:(unsigned long)i { encoder_buffer(self, MG_FS, b, o, i); }
+- (void)setVertexBufferOffset:(unsigned long)o atIndex:(unsigned long)i
+{
+	if (i < MG_MAX_BUFFERS) {
+		struct mg_binding *b = &_s->buf[MG_VS][i];
+		unsigned total = b->offset + b->size;
+		b->offset = (unsigned)o;
+		b->size = total > o ? total - (unsigned)o : 0;
+	}
+}
+- (void)setFragmentBufferOffset:(unsigned long)o atIndex:(unsigned long)i
+{
+	if (i < MG_MAX_BUFFERS) {
+		struct mg_binding *b = &_s->buf[MG_FS][i];
+		unsigned total = b->offset + b->size;
+		b->offset = (unsigned)o;
+		b->size = total > o ? total - (unsigned)o : 0;
+	}
+}
+- (void)setVertexBytes:(const void *)p length:(unsigned long)n atIndex:(unsigned long)i { encoder_bytes(self, MG_VS, p, n, i); }
+- (void)setFragmentBytes:(const void *)p length:(unsigned long)n atIndex:(unsigned long)i { encoder_bytes(self, MG_FS, p, n, i); }
+- (void)setVertexTexture:(id)t atIndex:(unsigned long)i { encoder_texture(self, MG_VS, t, i); }
+- (void)setFragmentTexture:(id)t atIndex:(unsigned long)i { encoder_texture(self, MG_FS, t, i); }
+- (void)setVertexSamplerState:(id)s atIndex:(unsigned long)i { encoder_sampler(self, MG_VS, s, i); }
+- (void)setFragmentSamplerState:(id)s atIndex:(unsigned long)i { encoder_sampler(self, MG_FS, s, i); }
+- (void)setViewport:(MTLViewport)v
+{
+	double a[6] = { v.originX, v.originY, v.width, v.height, v.znear, v.zfar };
+	memcpy(_s->viewport, a, sizeof(a));
+}
+- (void)setScissorRect:(MTLScissorRect)r
+{
+	_s->scissor[0] = (unsigned)r.x;
+	_s->scissor[1] = (unsigned)r.y;
+	_s->scissor[2] = (unsigned)r.width;
+	_s->scissor[3] = (unsigned)r.height;
+}
+- (void)setCullMode:(unsigned long)m { _s->cull = (unsigned)m; }
+- (void)setFrontFacingWinding:(unsigned long)w { _s->winding = (unsigned)w; }
+- (void)setTriangleFillMode:(unsigned long)f { _s->fill = (unsigned)f; }
+- (void)pushDebugGroup:(NSString *)s { }
+- (void)popDebugGroup { }
+- (void)insertDebugSignpost:(NSString *)s { }
+
+static void
+draw(MarbleRenderEncoder *e, unsigned long prim, unsigned long start, unsigned long count, unsigned long inst,
+    unsigned long base_inst, long base_vertex, unsigned long index_type, id ib, unsigned long ib_off)
+{
+	if (!e->_s->pipeline || !e->_pass.width) {
+		__sync_fetch_and_add(&st_skipped, 1);
+		if (!e->_pipeline || !e->_s->pipeline) {
+			__sync_fetch_and_add(&st_no_pipeline, 1);
+		} else {
+			__sync_fetch_and_add(&st_no_target, 1);
+		}
+		return;
+	}
+	unsigned isize = 0;
+	void *ires = NULL;
+	const void *iptr = NULL;
+	if (ib) {
+		isize = index_type == 1 ? 4 : 2;  /* MTLIndexTypeUInt16 0, UInt32 1 */
+		if ([ib isKindOfClass:[MarbleBuffer class]]) {
+			ires = ((MarbleBuffer *)ib)->_res;
+			iptr = ((MarbleBuffer *)ib)->_ptr;
+		}
+	}
+	if (!mg_draw(e->_s, (unsigned)prim, (unsigned)start, (unsigned)count, (unsigned)inst, (unsigned)base_inst,
+	    (int)base_vertex, isize, ires, iptr, (unsigned)ib_off)) {
+		__sync_fetch_and_add(&st_draws, 1);
+	} else {
+		__sync_fetch_and_add(&st_skipped, 1);
+	}
+}
+
+- (void)drawPrimitives:(unsigned long)p vertexStart:(unsigned long)s vertexCount:(unsigned long)n
+{
+	draw(self, p, s, n, 1, 0, 0, 0, nil, 0);
+}
+- (void)drawPrimitives:(unsigned long)p vertexStart:(unsigned long)s vertexCount:(unsigned long)n
+    instanceCount:(unsigned long)i
+{
+	draw(self, p, s, n, i, 0, 0, 0, nil, 0);
+}
+- (void)drawPrimitives:(unsigned long)p vertexStart:(unsigned long)s vertexCount:(unsigned long)n
+    instanceCount:(unsigned long)i baseInstance:(unsigned long)b
+{
+	draw(self, p, s, n, i, b, 0, 0, nil, 0);
+}
+- (void)drawIndexedPrimitives:(unsigned long)p indexCount:(unsigned long)n indexType:(unsigned long)t
+    indexBuffer:(id)ib indexBufferOffset:(unsigned long)o
+{
+	draw(self, p, 0, n, 1, 0, 0, t, ib, o);
+}
+- (void)drawIndexedPrimitives:(unsigned long)p indexCount:(unsigned long)n indexType:(unsigned long)t
+    indexBuffer:(id)ib indexBufferOffset:(unsigned long)o instanceCount:(unsigned long)i
+{
+	draw(self, p, 0, n, i, 0, 0, t, ib, o);
+}
+- (void)drawIndexedPrimitives:(unsigned long)p indexCount:(unsigned long)n indexType:(unsigned long)t
+    indexBuffer:(id)ib indexBufferOffset:(unsigned long)o instanceCount:(unsigned long)i baseVertex:(long)bv
+    baseInstance:(unsigned long)bi
+{
+	draw(self, p, 0, n, i, bi, bv, t, ib, o);
+}
+- (void)endEncoding
+{
+}
+- (void)dealloc
+{
+	free(_s);
+	[_keep release];
+	[_cb release];
+	[_label release];
+	[super dealloc];
+}
+@end
+
+@implementation MarbleCommandBuffer (Render)
+- (id)renderCommandEncoderWithDescriptor:(MTLRenderPassDescriptor *)d
+{
+	MarbleRenderEncoder *e = [[MarbleRenderEncoder alloc] init];
+	e->_s = calloc(1, sizeof(struct mg_state));
+	e->_keep = [[NSMutableArray alloc] init];
+	e->_cb = [self retain];
+	e->_s->pass = &e->_pass;
+	for (unsigned i = 0; i < MG_MAX_RT; i++) {
+		MTLRenderPassColorAttachmentDescriptor *c = d.colorAttachments[i];
+		id t = c.texture;
+		if (![t isKindOfClass:[MarbleTexture class]] || !((MarbleTexture *)t)->_res) {
+			continue;
+		}
+		[e->_keep addObject:t];
+		e->_pass.color[i] = ((MarbleTexture *)t)->_res;
+		e->_pass.level[i] = (unsigned)c.level;
+		e->_pass.slice[i] = (unsigned)c.slice;
+		e->_pass.load[i] = (unsigned)c.loadAction;
+		MTLClearColor cc = c.clearColor;
+		float f[4] = { (float)cc.red, (float)cc.green, (float)cc.blue, (float)cc.alpha };
+		memcpy(e->_pass.clear[i], f, sizeof(f));
+	}
+	if (mg_pass_begin(&e->_pass)) {
+		e->_pass.width = 0;
+	}
+	unsigned n = __sync_add_and_fetch(&st_passes, 1);
+	if (n == 1 || n % 256 == 0) {
+		lg("MarbleMetal: %u render passes, %u draws, %u skipped (%u no pipeline, %u no target)", n, st_draws, st_skipped,
+		    st_no_pipeline, st_no_target);
+	}
+	return [e autorelease];
 }
 @end

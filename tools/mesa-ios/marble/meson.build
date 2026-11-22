@@ -8,6 +8,7 @@ libmarblegpu = static_library(
     'catest.c',
     'marbledrm.c',
     'mgpu.c',
+    'mgdraw.c',
     freedreno_xml_header_files,
   ],
   c_args : ['-DCATEST_IOS', '-Wno-declaration-after-statement'],

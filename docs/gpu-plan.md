@@ -426,3 +426,23 @@ R3(실제 MTLDevice)를 네 단계로 나눔:
 - 남은 것:
   - `newLinearTextureWithDescriptor`의 offset 0x100(페이지 정렬 아님) → winsys offset 필요
   - XR 형식 550/554, 형식 23(R16Uint), 43(BGR5A1)
+
+### 2026-11-23 — G5 R3c-1: 렌더 인코더를 gallium으로 (`build-local/logs/gpuenc-2.log`)
+
+- `tools/mesa-ios/marble/mgdraw.c` + `mgpu.h`(C와 ObjC가 같이 씀):
+  - 렌더 패스: 프레임버퍼, 시작할 때 clear
+  - 파이프라인: 디스크립터의 블렌드와 정점 요소
+  - 뷰포트(Metal y 뒤집기, depth 0..1), scissor, 컬링
+  - 바인딩: 상수 버퍼 UBO n+1, device 버퍼 주소 UBO0, 모듈 상수 UBO15, 텍스처, 샘플러, constexpr 샘플러는 16+k(지금은 기본 linear)
+  - 인덱스 그리기, CPU 메모리 정점/인덱스
+- `MarbleRenderEncoder`(MarbleGallium.m): CA가 부르는 set*/draw* 메서드 구현. 정점 셰이더 입력 순서 = Metal 속성 인덱스(mg_shader가 같이 돌려줌)
+- 잡은 문제: 정점 속성 인덱스는 0–30 → 31을 읽어 Metal assert로 backboardd SIGABRT 반복
+- 결과: 크래시 없음. backboardd 256 패스, 그리기 0, 건너뜀 627
+  - 613번: 파이프라인 없음. 디스크립터 파이프라인(`fixed_vert_lph_spc` + `fixed_frag_lph_cpf`, function constant 특수화)이 팩에 없음
+  - 14번: 대상 텍스처 없음. 형식 550
+- 형식 550 = IOSurface `'b3a8'`
+  - 2평면: BGR10(XR) 32비트 + A8. 1125x2436, 13.9 MB
+  - 평면 0의 base/stride가 0으로 나와 import 못 함
+- 다음:
+  - 디스크립터 파이프라인: function constant 값을 기기에서 받아 호스트에서 특수화(또는 기기 air2nir)
+  - `b3a8`/`w30r`(554) 형식

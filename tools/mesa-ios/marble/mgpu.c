@@ -38,26 +38,10 @@ extern void marbledrm_log(const char *fmt, ...);
 struct pipe_screen *mg_screen;
 struct pipe_context *mg_pipe;
 
-int mg_open(void);
-void *mg_shader(int fragment, const char *path);
-double mg_now_ms(void);
-unsigned mg_format(unsigned mtl);
-void *mg_buffer_new(size_t size, void **map, uint64_t *iova);
-void *mg_buffer_import(void *ptr, size_t size, uint64_t *iova);
-void *mg_texture_new(unsigned mtl_format, unsigned type, unsigned w, unsigned h, unsigned d, unsigned layers,
-                     unsigned levels, unsigned samples, int render_target);
-void *mg_texture_import(void *ptr, size_t size, unsigned mtl_format, unsigned w, unsigned h, unsigned stride);
-int mg_texture_upload(void *tex, unsigned level, unsigned slice, unsigned x, unsigned y, unsigned z, unsigned w,
-                      unsigned h, unsigned d, const void *bytes, unsigned stride, unsigned layer_stride);
-void mg_resource_free(void *res);
-void *mg_sampler_new(unsigned min, unsigned mag, unsigned mip, unsigned s, unsigned t, unsigned r, float lod_min,
-                     float lod_max, unsigned aniso, int normalized);
-void *mg_flush(void);
-int mg_fence_wait(void *fence, uint64_t timeout_ns);
-void mg_fence_free(void *fence);
+#include "mgpu.h"
 
 /* one gallium context per process: every call that touches it holds this */
-static pthread_mutex_t mg_mutex = PTHREAD_MUTEX_INITIALIZER;
+pthread_mutex_t mg_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 double
 mg_now_ms(void)
@@ -119,14 +103,24 @@ mg_open_locked(void)
    return 0;
 }
 
+struct mg_shader_obj {
+   void *cso;
+   unsigned ninputs;
+   unsigned attr[32]; /* vertex shader: Metal attribute index of each input, in driver_location order */
+};
+
 /* like st/mesa (and air2nir.c): driver_location = declaration order */
 static void
-assign_io(nir_shader *s)
+assign_io(nir_shader *s, struct mg_shader_obj *o)
 {
    NIR_PASS(_, s, nir_remove_dead_variables, nir_var_shader_in | nir_var_shader_out, NULL);
    s->num_inputs = s->num_outputs = 0;
-   nir_foreach_shader_in_variable(var, s)
+   nir_foreach_shader_in_variable(var, s) {
+      if (s->info.stage == MESA_SHADER_VERTEX && s->num_inputs < 32)
+         o->attr[s->num_inputs] = var->data.location - VERT_ATTRIB_GENERIC0;
       var->data.driver_location = s->num_inputs++;
+   }
+   o->ninputs = s->num_inputs;
    nir_foreach_shader_out_variable(var, s)
       var->data.driver_location = s->num_outputs++;
 }
@@ -157,13 +151,18 @@ mg_shader(int fragment, const char *path)
    free(buf);
    if (!s || s->info.stage != st)
       return NULL;
-   assign_io(s);
+   struct mg_shader_obj *o = calloc(1, sizeof(*o));
+   assign_io(s, o);
    mg_screen->finalize_nir(mg_screen, s, true);
    struct pipe_shader_state ss = { .type = PIPE_SHADER_IR_NIR, .ir.nir = s };
    pthread_mutex_lock(&mg_mutex);
-   void *cso = fragment ? mg_pipe->create_fs_state(mg_pipe, &ss) : mg_pipe->create_vs_state(mg_pipe, &ss);
+   o->cso = fragment ? mg_pipe->create_fs_state(mg_pipe, &ss) : mg_pipe->create_vs_state(mg_pipe, &ss);
    pthread_mutex_unlock(&mg_mutex);
-   return cso;
+   if (!o->cso) {
+      free(o);
+      return NULL;
+   }
+   return o;
 }
 
 /* ---- MTLPixelFormat -> pipe_format (0: not supported yet, the caller logs it) ---- */
