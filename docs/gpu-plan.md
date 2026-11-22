@@ -365,3 +365,18 @@ R3(실제 MTLDevice)를 네 단계로 나눔:
 | R3d | backboardd가 잠금화면 프레임을 GPU로 합성 |
 
 - R3a 결과: 기기에서 `tds4i`가 `posix_memalign`으로 잡은 메모리(0x5a로 채움)를 렌더 타깃으로 가져와 그림 → **CPU가 그 메모리를 직접 읽어 초록 4096**. backboardd·SpringBoard 모두 같음
+
+### 2026-11-22 — G5 R3b-1: CA 파이프라인 팩을 기기에서 컴파일 ✅ (`build-local/logs/gpupack-2.log`)
+
+- **파이프라인 레코드 해석**: `tools/pipelinelib.py state` — `pipelines.desc` 섹션 7의 정점 속성(index, format, offset, buffer), 레이아웃(stride, step function), 색 첨부(형식, 블렌드 인자·연산, write mask)
+- **팩 생성**: `tools/capack.py` → `build-local/g4/capack/`
+  - 21개 파이프라인, 고유 vs/fs 쌍 12개, NIR 직렬화 약 400 KB
+  - `pipelines.json`: 파이프라인별 쌍 번호, 바인딩(UBO·장치 버퍼·텍스처·샘플러·constexpr 샘플러), varying, 정점 디스크립터, 색 상태
+  - `air2ir3`가 `vs.nir`/`fs.nir`와 `bind.json`을 씀
+- **기기 쪽**: `tools/mesa-ios/marble/mgpu.c` — 프로세스당 freedreno 화면·컨텍스트 하나(`mg_open`), 팩 NIR → deserialize → driver_location 지정 → `finalize_nir` → `create_vs/fs_state`(`mg_shader`)
+- **결과**: backboardd에서 **`CA pack: 21/21 pipelines have shaders`**, 크래시 없음
+  - 첫 쌍(uber 셰이더 `P0081Xm_A2Xghfc`) 7.7 s, 나머지 쌍 2–16 ms
+  - 7.7 s는 대부분 첫 ir3 초기화·uber 셰이더 크기 → 나중에 디스크 캐시 또는 호스트 미리 컴파일 검토
+- 잡은 문제: `lg()`는 printf 형식인데 `%@`(NSNumber)를 넘겨 SIGSEGV → `%d`
+- 아직: shaderdb 통계가 디버그 콜백으로 안 옴(비동기 컴파일 큐 추정)
+- 다음: **R3b-2** — MTLBuffer/MTLTexture/큐/커맨드 버퍼를 gallium 위에, 이름으로 팩 파이프라인 찾기

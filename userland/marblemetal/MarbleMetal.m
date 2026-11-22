@@ -450,6 +450,9 @@ new_buffer(void *bytes, unsigned long len, BOOL copy)
 
 int gpusubmit_run(const char *path);
 int catest_run(const char *test, const char *vs_path, const char *fs_path);
+int mg_open(void);
+void *mg_shader(int fragment, const char *path);
+double mg_now_ms(void);
 
 @interface MarbleMetalDevice : _MTLDevice
 @end
@@ -499,6 +502,27 @@ int catest_run(const char *test, const char *vs_path, const char *fs_path);
 					lg("mesa self-test -> %d", catest_run("tds4", vs.UTF8String, fs.UTF8String));
 					/* R3: render target in imported task memory */
 					lg("mesa import self-test -> %d", catest_run("tds4i", vs.UTF8String, fs.UTF8String));
+					/* R3b: compile every pipeline of the CA pack with ir3 on the device */
+					setenv("FD_MESA_DEBUG", "sysmem,noubwc,nolrz,shaderdb,serialc", 1);
+					NSString *pack = @"/System/Library/Extensions/MarbleMetal.bundle/capack";
+					NSDictionary *pl = [NSJSONSerialization JSONObjectWithData:
+					    [NSData dataWithContentsOfFile:[pack stringByAppendingPathComponent:@"pipelines.json"]]
+					    options:0 error:NULL];
+					NSMutableDictionary *done = [NSMutableDictionary dictionary];
+					unsigned ok = 0;
+					for (NSString *name in [pl.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+						NSNumber *pair = pl[name][@"pair"];
+						if (!done[pair]) {
+							double t0 = mg_now_ms();
+							void *v = mg_shader(0, [pack stringByAppendingFormat:@"/p%@.vs.nir", pair].UTF8String);
+							void *f = mg_shader(1, [pack stringByAppendingFormat:@"/p%@.fs.nir", pair].UTF8String);
+							lg("pipeline pair %d (%s): vs %p fs %p, %.0f ms", pair.intValue, name.UTF8String, v, f,
+							    mg_now_ms() - t0);
+							done[pair] = @(v && f);
+						}
+						ok += [done[pair] boolValue];
+					}
+					lg("CA pack: %u/%lu pipelines have shaders", ok, (unsigned long)pl.count);
 				}
 #endif
 			});

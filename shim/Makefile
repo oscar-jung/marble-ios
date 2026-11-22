@@ -199,6 +199,7 @@ xnu-gpudraw:
 # logs "MARBLE GPU USER: gpusubmit: ..." to the kernel log.
 GPU_SVC_CAPTURE ?= ../build-local/g4/tds4f.mrpl
 GPU_SVC_NIR ?= ../build-local/g4/nir-tds4
+GPU_SVC_PACK ?= ../build-local/g4/capack
 xnu-gpusvc:
 	$(MAKE) -C ../userland/marblemetal
 	rm -rf $(INSTALL_DIR)
@@ -208,6 +209,8 @@ xnu-gpusvc:
 	# G5 R2: NIR of the CA Tds4 pipeline (catest CATEST_SAVE on the Linux host)
 	if [ -f $(GPU_SVC_NIR)/vs.nir ]; then cp $(GPU_SVC_NIR)/vs.nir $(INSTALL_DIR)/System/Library/Extensions/MarbleMetal.bundle/tds4_vs.nir; \
 	  cp $(GPU_SVC_NIR)/fs.nir $(INSTALL_DIR)/System/Library/Extensions/MarbleMetal.bundle/tds4_fs.nir; fi
+	# G5 R3b: CA pipeline pack (tools/capack.py)
+	if [ -d $(GPU_SVC_PACK) ]; then cp -R $(GPU_SVC_PACK) $(INSTALL_DIR)/System/Library/Extensions/MarbleMetal.bundle/capack; fi
 	codesign -f -s - -i org.marble.MarbleMetal $(INSTALL_DIR)/System/Library/Extensions/MarbleMetal.bundle
 	$(MAKE) xnu ADT_FLAGS="--ufs --gpu-fw $(GPU_FW) --install $(INSTALL_DIR)" \
 		XNU_CMDLINE="$(XNU_CMDLINE) ufsrw=1 rootrw=1 marblegpu=2 marblemetal=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 -noprogress rd=ufsroot0 ufsroot=ios"

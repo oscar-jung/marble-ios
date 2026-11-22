@@ -99,6 +99,60 @@ class PipelineLib:
         return self.metal.get(name)
 
 
+def _items(d, base):
+    """array at base: u32 count, count x u32 offsets (from base) -> items"""
+    n = struct.unpack_from('<I', d, base)[0]
+    if not 1 <= n <= 16:
+        return None
+    offs = struct.unpack_from('<%dI' % n, d, base + 4)
+    if offs[0] != 4 + 4 * n or list(offs) != sorted(offs):
+        return None
+    out = []
+    for o in offs:
+        p = base + o
+        nf = d[p]
+        if not 1 <= nf <= 16 or d[p + 1] != 0 or d[p + 2] != 4:
+            return None
+        fields, q = {}, p + 1
+        for _ in range(nf):
+            k, sz = d[q], d[q + 1]
+            if sz not in (1, 2, 4, 8):
+                return None
+            fields[k] = int.from_bytes(d[q + 2:q + 2 + sz], 'little')
+            q += 2 + sz
+        out.append(fields)
+    return out
+
+
+def pipeline_state(lib, name):
+    """Decode the parts of a pipeline record CoreAnimation relies on:
+    vertex attributes {0 index, 1 MTLVertexFormat, 2 offset, 3 buffer},
+    vertex buffer layouts {0 buffer?, 3 stride}, colour attachments
+    {0 index, 1 MTLPixelFormat, 2 blending, 3 srcRGB, 4 dstRGB, 5 rgbOp,
+    6 srcAlpha, 7 dstAlpha, 8 alphaOp, 9 writeMask}. Keys were matched by
+    comparing records that differ in one property (format, blend, attrs)."""
+    d = lib.desc
+    i = d.find(b'com.apple.coreanimation.draw.' + name.encode() + b'\0')
+    if i < 0:
+        return None
+    end = d.find(b'com.apple.coreanimation.draw.', i + 1)
+    end = len(d) if end < 0 else end
+    arrays = []
+    p = d.find(b'\0', i) + 1
+    while p < end - 8:
+        it = _items(d, p)
+        if it:
+            arrays.append(it)
+            p += 4
+        else:
+            p += 1
+    attrs = [a for a in arrays if all(1 in f and f[1] in range(1, 60) and 3 in f for f in a)]
+    colours = [a for a in arrays if all(1 in f and f[1] >= 10 for f in a) and a[0].get(0, -1) == 0]
+    layouts = [a for a in arrays if all(3 in f and 1 not in f for f in a)]
+    return {'arrays': arrays, 'attributes': attrs[0] if attrs else [], 'colors': colours[-1] if colours else [],
+            'layouts': layouts[0] if layouts else []}
+
+
 def metallib_functions(lib):
     """MTLB file -> {function name: AIR bitcode}."""
     fl_off = struct.unpack_from('<Q', lib, 0x18)[0]
@@ -134,6 +188,10 @@ def main():
     if cmd == 'list':
         for n, fns in sorted(lib.pipelines.items()):
             print(n, ' '.join(f for f, _ in fns))
+    elif cmd == 'state':
+        for pl in sys.argv[3:]:
+            st = pipeline_state(lib, pl)
+            print(pl, 'attrs', st['attributes'], 'colors', st['colors'])
     elif cmd == 'functions':
         inv = {v: k for k, v in lib.fn_index.items()}
         for i in range(len(lib.entries)):

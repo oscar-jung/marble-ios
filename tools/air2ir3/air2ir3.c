@@ -6,7 +6,9 @@
  *
  * Translates both functions of a render pipeline (air2nir.c), links vertex
  * outputs to fragment inputs by their AIR names, and writes
- * OUTDIR/{vs,fs}.{bin,txt}.
+ * OUTDIR/{vs,fs}.{bin,txt}. Also OUTDIR/{vs,fs}.nir (nir_serialize of the
+ * translated NIR, before any driver lowering: what MarbleMetal compiles on
+ * the device) and OUTDIR/bind.json (what each stage binds).
  */
 #include <errno.h>
 #include <stdio.h>
@@ -14,11 +16,42 @@
 #include <string.h>
 
 #include "air2nir.h"
+#include "nir_serialize.h"
+#include "util/blob.h"
 #include "nir_builder.h"
 #include "common/freedreno_dev_info.h"
 #include "ir3/ir3_compiler.h"
 #include "ir3/ir3_nir.h"
 #include "ir3/ir3_shader.h"
+
+static void fail(const char *fmt, ...);
+
+static void
+save_nir(const char *dir, const char *name, nir_shader *s)
+{
+   struct blob b;
+   blob_init(&b);
+   nir_serialize(&b, s, false);
+   char p[1024];
+   snprintf(p, sizeof(p), "%s/%s", dir, name);
+   FILE *f = fopen(p, "wb");
+   if (!f)
+      fail("%s", p);
+   fwrite(b.data, 1, b.size, f);
+   fclose(f);
+   blob_finish(&b);
+}
+
+static void
+bind_json(FILE *f, const char *stage, const struct binding_info *b)
+{
+   fprintf(f, "  \"%s\": {\"ubos\": %u, \"device_buffers\": %u, \"textures\": %u, \"samplers\": %u, "
+           "\"const_size\": %u, \"constexpr_samplers\": [", stage, b->ubos, b->device_buffers, b->textures,
+           b->samplers, b->const_size);
+   for (unsigned k = 0; k < b->nconstexpr; k++)
+      fprintf(f, "%s\"%#llx\"", k ? ", " : "", (unsigned long long)b->constexpr_samplers[k]);
+   fprintf(f, "]}");
+}
 
 static void
 fail(const char *fmt, ...)
@@ -122,6 +155,20 @@ main(int argc, char **argv)
    static struct binding_info vb, fb;
    nir_shader *vs = air_translate(argv[ai + 1], MESA_SHADER_VERTEX, ir3_get_compiler_options(compiler), vary, &nvary, &vb);
    nir_shader *fs = air_translate(argv[ai + 2], MESA_SHADER_FRAGMENT, ir3_get_compiler_options(compiler), vary, &nvary, &fb);
+   save_nir(dir, "vs.nir", vs);
+   save_nir(dir, "fs.nir", fs);
+   {
+      FILE *jf = open_out(dir, "bind.json", "w");
+      fprintf(jf, "{\n");
+      bind_json(jf, "vs", &vb);
+      fprintf(jf, ",\n");
+      bind_json(jf, "fs", &fb);
+      fprintf(jf, ",\n  \"varyings\": [");
+      for (unsigned i = 0; i < nvary; i++)
+         fprintf(jf, "%s\"%s\"", i ? ", " : "", vary[i].name);
+      fprintf(jf, "]\n}\n");
+      fclose(jf);
+   }
    compile(vs, dir, "vs", &vb);
    compile(fs, dir, "fs", &fb);
 
