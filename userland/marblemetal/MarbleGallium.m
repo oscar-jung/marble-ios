@@ -992,7 +992,10 @@ draw(MarbleRenderEncoder *e, unsigned long prim, unsigned long start, unsigned l
 		e->_pass.width = 0;
 	}
 	unsigned n = __sync_add_and_fetch(&st_passes, 1);
-	if (n == 1 || n % 256 == 0) {
+	static double last_ms;
+	double now = mg_now_ms();
+	if (n == 1 || now - last_ms > 5000) {
+		last_ms = now;
 		lg("MarbleMetal: %u render passes, %u draws, %u skipped (%u no pipeline, %u no target)", n, st_draws, st_skipped,
 		    st_no_pipeline, st_no_target);
 	}

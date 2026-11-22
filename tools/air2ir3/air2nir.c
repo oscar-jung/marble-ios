@@ -11,7 +11,7 @@
  *   Metal device buffer [[buffer(n)]]     -> global, address = UBO0[n] (u64)
  *   module constants (lookup tables)      -> UBO CONST_UBO
  *   Metal texture(n) / sampler(n)         -> texture n / sampler n
- *   constexpr sampler k                   -> sampler CONSTEXPR_SAMPLER0+k
+ *   constexpr sampler k                   -> sampler CONSTEXPR_SAMPLER0+k (12+k)
  *   [[color(n)]] input (framebuffer fetch) -> bindless set FB_READ_SET,
  *                                            slot FB_READ_SLOT + n
  */

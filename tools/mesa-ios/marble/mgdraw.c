@@ -7,7 +7,7 @@
  *   Metal constant buffer n -> UBO n+1
  *   Metal device buffer n   -> address in UBO0[n] (u64)
  *   module constants        -> UBO 15
- *   texture/sampler n       -> slot n; constexpr sampler k -> sampler 16+k
+ *   texture/sampler n       -> slot n; constexpr sampler k -> sampler 12+k
  */
 #include <pthread.h>
 #include <stdio.h>
@@ -21,6 +21,7 @@
 #include "util/u_inlines.h"
 
 #include "mgpu.h"
+
 
 extern struct pipe_screen *mg_screen;
 extern struct pipe_context *mg_pipe;
@@ -341,12 +342,13 @@ bind_stage(const struct mg_state *s, int st)
    }
    if (nv)
       mg_pipe->set_sampler_views(mg_pipe, stage, 0, nv, 0, (struct pipe_sampler_view **)s->view[st]);
-   void *smp[16 + MG_MAX_CONSTEXPR];
-   for (unsigned i = 0; i < 16; i++)
+   /* a6xx: 16 samplers (fd6_texture_key); air2nir puts constexpr sampler k at 12 + k */
+   void *smp[16];
+   for (unsigned i = 0; i < 12; i++)
       smp[i] = s->smp[st][i] ? s->smp[st][i] : default_sampler();
-   for (unsigned k = 0; k < MG_MAX_CONSTEXPR; k++)
-      smp[16 + k] = s->constexpr_smp[st][k] ? s->constexpr_smp[st][k] : default_sampler();
-   mg_pipe->bind_sampler_states(mg_pipe, stage, 0, 16 + MG_MAX_CONSTEXPR, smp);
+   for (unsigned k = 0; k < 4; k++)
+      smp[12 + k] = s->constexpr_smp[st][k] ? s->constexpr_smp[st][k] : default_sampler();
+   mg_pipe->bind_sampler_states(mg_pipe, stage, 0, 16, smp);
 }
 
 int
@@ -407,7 +409,6 @@ mg_draw(const struct mg_state *s, unsigned prim, unsigned start, unsigned count,
       }
    }
    mg_pipe->set_vertex_buffers(mg_pipe, p->nvb, vb);
-
    bind_stage(s, MG_VS);
    bind_stage(s, MG_FS);
 

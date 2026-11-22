@@ -468,3 +468,19 @@ R3(실제 MTLDevice)를 네 단계로 나눔:
   - 이름 조회 46/57, label 조회 29/35 찾음
   - 못 찾은 것: `TcmaLln`/`Tc4p`/`Bdso` label, `P0551` 이름, `Tipc`
 - 다음: 그리기 대상 형식 `b3a8`(550)/`w30r`(554)
+
+### 2026-11-23 — G5 R3c-3: CA가 GPU로 그림 ✅ (`build-local/logs/gpusrgb-8.log`)
+
+- **형식**:
+  - D22 ADT `/product` `artwork-display-gamut`이 `P3`라서, Metal 장치가 있으면 CA가 XR 형식(`b3a8`/`w30r`)을 씀
+  - `tools/mkadt_marble.py`가 이를 `sRGB`로 바꿈 → CA가 BGRA8 표면과 `PBGRA` 파이프라인을 씀
+  - 패널도 8비트 BGRA이고, 프레임버퍼의 CPU 복사도 BGRA만 처리함
+- **크래시 1**: backboardd가 두 번째 그리기에서 SIGSEGV(`fd6_emit_3d_state`, `ctx->batch` 쓰레기)
+  - 원인: a6xx 텍스처 상태 키가 샘플러 16개(`fd6_texture_key.samp_seqno[16]`)인데, constexpr 샘플러를 16+k에 두어 32개를 바인딩 → 스택 넘침
+  - 고침: air2nir `CONSTEXPR_SAMPLER0` = 12. CA 셰이더는 인자 샘플러 ≤ 2, constexpr ≤ 3. 기기는 16개만 바인딩
+- **고친 것 2**: fence가 batch를 가리키면, 기다리는 쪽(완료 스레드)이 잠금 없이 flush함 → commit 때 잠금 안에서 `fence_finish(…, 0)`
+- **빌드 함정**: 번들 Makefile이 Mesa 라이브러리에 의존하지 않아 재링크가 안 됐음 → 의존성 추가
+- **결과**: backboardd 222 패스, **그리기 451번 GPU 실행**
+  - 건너뜀 97: 파이프라인 없음
+  - 크래시, fence 타임아웃 없음
+  - 화면 스왑은 BGRA IOSurface

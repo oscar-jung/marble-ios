@@ -397,6 +397,10 @@ mg_flush(void)
       return NULL;
    pthread_mutex_lock(&mg_mutex);
    mg_pipe->flush(mg_pipe, &fence, 0);
+   /* a fence still naming a batch gets that batch flushed by whoever waits
+    * on it: do it here, with the lock, not on the completion thread */
+   if (fence)
+      mg_screen->fence_finish(mg_screen, mg_pipe, fence, 0);
    pthread_mutex_unlock(&mg_mutex);
    return fence;
 }
@@ -413,5 +417,7 @@ void
 mg_fence_free(void *fence)
 {
    struct pipe_fence_handle *f = fence;
+   pthread_mutex_lock(&mg_mutex);
    mg_screen->fence_reference(mg_screen, &f, NULL);
+   pthread_mutex_unlock(&mg_mutex);
 }

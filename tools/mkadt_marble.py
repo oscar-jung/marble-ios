@@ -144,6 +144,10 @@ def build(qemu=False, ufs=False, gpu_fw=None, install=None, gpu_replay=None):
             ("graphics-featureset-fallbacks", cstr("APPLE3:APPLE2:APPLE1:GLES2,0")),
             ("home-button-type", struct.pack("<I", 2)),
         ]))
+    # Display gamut sRGB, not D22's P3: with a Metal device CoreAnimation then
+    # renders BGRA8 like the panel (and the framebuffer's CPU copy), not the
+    # extended-range 'b3a8'/'w30r' formats the Adreno has no equivalent of.
+    set_prop(child(root, "product"), "artwork-display-gamut", cstr("sRGB"))
     if gpu_fw:
         import zapblob
         zap, _ = zapblob.pack(os.path.join(gpu_fw, "a730_zap"))

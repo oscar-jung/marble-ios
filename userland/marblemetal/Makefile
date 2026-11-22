@@ -13,7 +13,7 @@ MESA_LIBS := $(addprefix $(MESA_B)/,src/gallium/drivers/freedreno/marble/libmarb
 HAVE_MESA := $(wildcard $(MESA_B)/src/gallium/drivers/freedreno/marble/libmarblegpu.a)
 MESA_FLAGS := $(if $(HAVE_MESA),-DMARBLE_MESA $(MESA_LIBS) -lc++ -lz,)
 all: $(OUT)/MarbleMetal $(OUT)/Info.plist
-$(OUT)/MarbleMetal: MarbleMetal.m MarbleGallium.m ../../tools/mesa-ios/marble/mgpu.h ../gpusubmit.c Makefile
+$(OUT)/MarbleMetal: MarbleMetal.m MarbleGallium.m ../../tools/mesa-ios/marble/mgpu.h $(HAVE_MESA) ../gpusubmit.c Makefile
 	mkdir -p $(OUT)
 	xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -bundle -fno-objc-arc \
 		-Wall -Wextra -Werror -Wno-unused-parameter -framework Foundation -framework Metal -framework IOKit -framework IOSurface \

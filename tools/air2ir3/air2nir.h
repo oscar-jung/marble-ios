@@ -10,7 +10,7 @@
 #include "nir.h"
 
 #define CONST_UBO          15
-#define CONSTEXPR_SAMPLER0 16
+#define CONSTEXPR_SAMPLER0 12 /* a6xx binds 16 samplers: CA uses <= 2 + 3 */
 #define MAX_VARYINGS       32
 /* fb read descriptor, as gallium freedreno: FS set 4, last image slots
  * (IR3_BINDLESS_IMAGE_OFFSET 32 + IR3_BINDLESS_IMAGE_COUNT 32 - 1 - 8 RTs) */
