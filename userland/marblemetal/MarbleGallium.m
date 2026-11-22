@@ -222,13 +222,11 @@ new_texture(MTLTextureDescriptor *d)
 static void
 texture_over(MarbleTexture *t, void *ptr, size_t size, unsigned long stride)
 {
-	if (!ptr || ((uintptr_t)ptr & (MG_PAGE - 1))) {
-		lg("MarbleTexture: linear memory %p not page aligned (%lux%lu fmt %lu): no GPU resource", ptr, t->_w, t->_h,
-		    t->_format);
+	if (!ptr) {
 		return;
 	}
-	t->_res = mg_texture_import(ptr, (size + MG_PAGE - 1) & ~(MG_PAGE - 1), (unsigned)t->_format, (unsigned)t->_w,
-	    (unsigned)t->_h, (unsigned)stride);
+	/* mg_texture_import takes the pages ptr starts in and uses the offset inside them */
+	t->_res = mg_texture_import(ptr, size, (unsigned)t->_format, (unsigned)t->_w, (unsigned)t->_h, (unsigned)stride);
 	if (!t->_res) {
 		lg("MarbleTexture: import %p %lux%lu fmt %lu stride %lu failed", ptr, t->_w, t->_h, t->_format, stride);
 	}
