@@ -689,3 +689,17 @@ ios-sweet 패치를 적용한 트리(`xnu-8796.141.3` + 0001–0081 + 1000)를 �
   - 리셋은 **GO로 SE4가 실제 전송을 시작할 때** 일어남. SE4 클록은 DFS 레벨 0 = XO 19.2 MHz, `geni_se_init` 레지스터는 부트로더가 이미 설정해 둠
   - 남은 후보: 그 시점의 데이터 DMA 경로 (QUP→DDR ICC 투표 `qup-ddr`/`snoc-llcc`), SE↔GPI 바인딩/보안 설정(TZ), 하이퍼바이저 정책
 - 다음: Android가 터치를 쓰는 상태의 GPI/SE4/apps SMMU 레지스터를 봐야 함 (루트 필요). 기본 UI 이미지는 그대로 (터치는 SE4에서 멈춤, `marbletouchgsi` 없으면 GPI 경로 안 탐)
+
+### 2026-11-22 — 터치 4단계: 순정 커널 소스와 비교 (`build-local/logs/gpi-14..20.log`, 패치 1022)
+
+- 소스: 샤오미 공개 커널 `MiCode/Xiaomi_Kernel_OpenSource` `marble-s-oss` (msm `drivers/dma/qcom/gpi.c` + `msm_gpi_mmio.h`, `drivers/spi/spi-msm-geni.c`, `drivers/platform/msm/msm-geni-se.c`, `drivers/interconnect/qcom/waipio.c`, `drivers/pinctrl/qcom/pinctrl-cape.h`). 루트 없이 비교
+- 순정과 달랐던 점 (고침):
+  - **gpii**: SE4 `dmas` 다섯째 인자 2 = static gpii 번호 1 → **gpii 0** (`static-gpii-mask 0x01`). 동적 풀(`0x7e`)이 아님
+  - **SE4 모드**: msm `geni_se_init`은 GSI에서도 `SE_GENI_DMA_MODE_EN = 0`, `SE_GSI_EVENT_EN = 0` (부트로더가 남긴 값은 1 / 0xf, 업스트림 `select_gpi_mode`도 1 / 0xf)
+  - **버스 투표**: `qup-core`(BCM QUP0) 외에 `qup-ddr` 경로. waipio icc 기준 qhm_qup0 → a2noc → **SN3** (keepalive 아님) → SN0 → SH0 → MC0 → SN3 투표 추가
+- 같았던 점: GPI 레지스터 맵·채널/이벤트 링·인터럽트·scratch(pair/proto/seid)·QoS, TRE 형식(CONFIG0/GO/DMA 타입·플래그), 핀 기능(gpio16–19 = qup4 = 함수 1), 클록 투표(m/s AHB, core, core2x, S4). QUP 드라이버들에는 SCM/하이퍼바이저 호출이 없음
+- 그래도 GO에서 리셋. 추가 확인:
+  - TX 링을 매핑 안 된 IOVA에 두면 CB74가 **변환 폴트를 보고** (FAR 0x140000, SID 0x5b6), 리셋 없음 → 우리 SMMU 컨텍스트가 실제 경로이고, SMMU 폴트는 리셋으로 이어지지 않음
+  - **RX 전용 GO**(GPI가 SE4에 TX 데이터를 쓰지 않음)도 리셋. CBAR VMID 3(HLOS)도 리셋 → SE4 엔진이 GO를 실행하는 것 자체가 원인
+  - 리셋 후 Android 커맨드라인 `bootinfo.pdreason=0x2` (평소 재부팅은 0x80). GPU CP 리셋(cp-6, SCM 조리개로 해결)과 같은 값 → 보안 쪽(TZ/하이퍼바이저)이 일으킨 리셋으로 보임
+- 결론: 소프트웨어 순서는 이제 순정과 같음. 남은 차이는 SE4/QUP의 **하드웨어 상태** (부트로더 이후 Android가 바꾸는 것, 혹은 TZ 쪽 설정) → 터치 동작 중인 Android에서 SE4(0x990000)·GPI gpii 0·apps SMMU CB·GCC S4 레지스터를 읽어 비교해야 함 (루트 필요)
