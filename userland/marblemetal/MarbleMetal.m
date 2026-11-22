@@ -369,6 +369,7 @@ probe_new(const char *proto)
 /* Pipeline/function lookups by name: log the name (G4 needs the list) */
 #ifdef MARBLE_MESA
 static id new_function(NSString *name, NSString *specialized);
+static id new_named_pipeline(NSString *name);
 #endif
 
 @interface MarbleProbe (Names)
@@ -377,8 +378,12 @@ static id new_function(NSString *name, NSString *specialized);
 @implementation MarbleProbe (Names)
 - (id)newRenderPipelineStateWithName:(NSString *)name options:(unsigned long)o reflection:(id *)r error:(NSError **)e
 {
+#ifdef MARBLE_MESA
+	return new_named_pipeline(name);
+#else
 	lg("%s -newRenderPipelineStateWithName:%s options:%lu", class_getName(object_getClass(self)), name.UTF8String, o);
 	return probe_new("MTLRenderPipelineState");
+#endif
 }
 - (id)newComputePipelineStateWithName:(NSString *)name options:(unsigned long)o reflection:(id *)r error:(NSError **)e
 {
@@ -580,11 +585,17 @@ int mg_open(void);
 					/* the shared cache CA's pipelines use (MarbleGallium.m): compiled before CA asks */
 					pack_load();
 					unsigned ok = 0;
+					/* the named pipelines CA asks for at start (warm); the rest compile on first use */
+					unsigned nwarm = 0;
 					for (NSString *name in [pl.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
+						if (![pl[name][@"warm"] boolValue]) {
+							continue;
+						}
+						nwarm++;
 						NSArray *sh = pack_compile(pl[name][@"pair"]);
 						ok += [sh[0] pointerValue] && [sh[1] pointerValue];
 					}
-					lg("CA pack: %u/%lu pipelines have shaders", ok, (unsigned long)pl.count);
+					lg("CA pack: %u/%u warm pipelines have shaders (%lu in the pack)", ok, nwarm, (unsigned long)pl.count);
 				}
 #endif
 			});

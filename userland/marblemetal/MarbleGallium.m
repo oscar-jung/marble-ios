@@ -506,6 +506,7 @@ new_sampler(MTLSamplerDescriptor *d)
 
 static NSDictionary *pack;       /* pipelines.json */
 static NSMutableDictionary *pack_by_functions; /* "vertex fragment" -> pipeline name */
+static NSMutableDictionary *pack_by_key;       /* descriptor label key (capack.py label_key) -> pipeline name */
 static NSMutableDictionary *pack_shaders;      /* pair -> @[vs cso, fs cso] as NSValue */
 static NSMutableSet *pack_vertex;              /* vertex function names */
 static NSMutableDictionary *pack_consts;       /* "p<N>.vs" -> module constant data */
@@ -519,18 +520,23 @@ pack_load(void)
 		NSData *j = [NSData dataWithContentsOfFile:[pack_dir stringByAppendingPathComponent:@"pipelines.json"]];
 		pack = j ? [[NSJSONSerialization JSONObjectWithData:j options:0 error:NULL] retain] : nil;
 		pack_by_functions = [[NSMutableDictionary alloc] init];
+		pack_by_key = [[NSMutableDictionary alloc] init];
 		pack_shaders = [[NSMutableDictionary alloc] init];
 		pack_vertex = [[NSMutableSet alloc] init];
 		pack_consts = [[NSMutableDictionary alloc] init];
 		for (NSString *name in pack) {
+			NSString *key = pack[name][@"key"];
+			if (key) {
+				pack_by_key[key] = name;
+			}
 			NSArray *f = pack[name][@"functions"];
 			if (f.count == 2) {
 				pack_by_functions[[NSString stringWithFormat:@"%@ %@", f[0], f[1]]] = name;
 				[pack_vertex addObject:f[0]];
 			}
 		}
-		lg("CA pack: %lu pipelines, %lu by function pair", (unsigned long)pack.count,
-		    (unsigned long)pack_by_functions.count);
+		lg("CA pack: %lu pipelines, %lu by label, %lu by function pair", (unsigned long)pack.count,
+		    (unsigned long)pack_by_key.count, (unsigned long)pack_by_functions.count);
 	});
 }
 
@@ -620,7 +626,16 @@ pipeline_gallium(MarblePipeline *p, MTLRenderPipelineDescriptor *d)
 			}
 		}
 	}
-	for (unsigned i = 0; i < MG_MAX_RT; i++) {
+	for (NSDictionary *c in d ? nil : p->_entry[@"colors"]) {
+		unsigned i = [c[@"index"] unsignedIntValue];
+		if (i < MG_MAX_RT) {
+			pd.rt[i] = (struct mg_rt){ [c[@"format"] unsignedIntValue], [c[@"blending"] unsignedIntValue],
+				[c[@"src_rgb"] unsignedIntValue], [c[@"dst_rgb"] unsignedIntValue], [c[@"rgb_op"] unsignedIntValue],
+				[c[@"src_alpha"] unsignedIntValue], [c[@"dst_alpha"] unsignedIntValue], [c[@"alpha_op"] unsignedIntValue],
+				[c[@"write_mask"] unsignedIntValue] };
+		}
+	}
+	for (unsigned i = 0; d && i < MG_MAX_RT; i++) {
 		MTLRenderPipelineColorAttachmentDescriptor *c = d.colorAttachments[i];
 		if (!c.pixelFormat) {
 			continue;
@@ -632,23 +647,11 @@ pipeline_gallium(MarblePipeline *p, MTLRenderPipelineDescriptor *d)
 	return mg_pipeline_new(p->_vs, p->_fs, &pd);
 }
 
-static id
-new_pipeline(MTLRenderPipelineDescriptor *d)
+/* the pack pipeline's shaders, bindings and gallium state (d: its descriptor, or nil: the pack's own state) */
+static void
+pipeline_fill(MarblePipeline *p, NSString *name, MTLRenderPipelineDescriptor *d)
 {
-	pack_load();
-	MarblePipeline *p = [[MarblePipeline alloc] init];
-	p->_label = [d.label copy];
-	NSString *vn = function_name(d.vertexFunction), *fn = function_name(d.fragmentFunction);
-	for (unsigned i = 0; i < 8; i++) {
-		p->_formats[i] = d.colorAttachments[i].pixelFormat;
-	}
-	NSString *name = d.label && pack[d.label] ? d.label : nil;
-	const char *how = "label";
-	if (!name && vn && fn) {
-		name = pack_by_functions[[NSString stringWithFormat:@"%@ %@", vn, fn]];
-		how = "functions";
-	}
-	if (name) {
+	{
 		p->_name = [name retain];
 		p->_entry = [pack[name] retain];
 		NSArray *s = pack_compile(p->_entry[@"pair"]);
@@ -671,9 +674,52 @@ new_pipeline(MTLRenderPipelineDescriptor *d)
 		}
 		p->_mg = pipeline_gallium(p, d);
 	}
+}
+
+static NSString *const label_prefix = @"com.apple.coreanimation.draw.";
+
+static id
+new_pipeline(MTLRenderPipelineDescriptor *d)
+{
+	pack_load();
+	MarblePipeline *p = [[MarblePipeline alloc] init];
+	p->_label = [d.label copy];
+	NSString *vn = function_name(d.vertexFunction), *fn = function_name(d.fragmentFunction);
+	for (unsigned i = 0; i < 8; i++) {
+		p->_formats[i] = d.colorAttachments[i].pixelFormat;
+	}
+	/* com.apple.coreanimation.draw.<key>: the pipelinelib variant CA would have specialized */
+	NSString *name = nil;
+	const char *how = "label";
+	if ([d.label hasPrefix:label_prefix]) {
+		name = pack_by_key[[d.label substringFromIndex:label_prefix.length]];
+	} else if (d.label && pack[d.label]) {
+		name = d.label;
+	}
+	if (!name && vn && fn) {
+		name = pack_by_functions[[NSString stringWithFormat:@"%@ %@", vn, fn]];
+		how = "functions";
+	}
+	if (name) {
+		pipeline_fill(p, name, d);
+	}
 	lg("pipeline %s: label %s, vertex %s, fragment %s, color0 %lu -> %s%s%s", name ? "found" : "NOT IN PACK",
 	    d.label.UTF8String ?: "-", vn.UTF8String ?: "-", fn.UTF8String ?: "-", p->_formats[0],
 	    name ? name.UTF8String : "", name ? " by " : "", name ? how : "");
+	return p;
+}
+
+/* -newRenderPipelineStateWithName: of the pipeline library: the pack's own vertex and colour state */
+static id
+new_named_pipeline(NSString *name)
+{
+	pack_load();
+	MarblePipeline *p = [[MarblePipeline alloc] init];
+	p->_label = [name copy];
+	if (pack[name]) {
+		pipeline_fill(p, name, nil);
+	}
+	lg("pipeline %s: name %s", p->_mg ? "found" : "NOT IN PACK", name.UTF8String);
 	return p;
 }
 

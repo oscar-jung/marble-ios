@@ -446,3 +446,25 @@ R3(실제 MTLDevice)를 네 단계로 나눔:
 - 다음:
   - 디스크립터 파이프라인: function constant 값을 기기에서 받아 호스트에서 특수화(또는 기기 air2nir)
   - `b3a8`/`w30r`(554) 형식
+
+### 2026-11-23 — G5 R3c-2: CA 디스크립터 파이프라인 = pipelinelib 변형 (`build-local/logs/gpuenc-3.log`)
+
+- CA의 디스크립터 label `com.apple.coreanimation.draw.<key>`는 pipelinelib 변형 이름에서 `Xm`(첫 `_` 앞)과 `A2`(`Xh` 앞)만 뺀 것
+  - 예: `Pw30rBsov_TcimXhfcx_Isrc` = `Pw30rBsovXm_TcimA2Xhfcx_Isrc`
+  - 형식 접두사(`Pb3a8`/`Pw30r`)까지 같은 변형이 이미 특수화되어 있음
+  - → function constant 특수화가 필요 없음
+- `tools/capack.py`:
+  - 대상: 기본 21개 + `Pb3a8`/`Pw30r`/`PBGRA` 변형 전부. 786 파이프라인, 셰이더 쌍 442개, 5.4 MB
+  - 항목마다 `key`(label 형태)와 `warm`(부팅 때 미리 컴파일)
+  - air2ir3가 실패한 쌍은 건너뜀: `Tipc`, 텍스처 쓰기 1개
+- 기기:
+  - label key로 찾음
+  - pipeline library의 `newRenderPipelineStateWithName:`도 실제 파이프라인(팩의 정점/색 상태)
+  - 나머지는 처음 쓸 때 컴파일
+- 결과(backboardd 256 패스):
+  - 건너뜀 615
+    - 파이프라인 없음 106 (전에는 613)
+    - 대상 없음 509
+  - 이름 조회 46/57, label 조회 29/35 찾음
+  - 못 찾은 것: `TcmaLln`/`Tc4p`/`Bdso` label, `P0551` 이름, `Tipc`
+- 다음: 그리기 대상 형식 `b3a8`(550)/`w30r`(554)

@@ -40,10 +40,26 @@ def cpath(p):
     return p.replace(ROOT, '/w')
 
 
+PACK_FORMATS = ('Pb3a8', 'Pw30r', 'PBGRA')
+
+
+def label_key(name):
+    """CA's descriptor pipelines are labelled com.apple.coreanimation.draw.<key>:
+    the pipelinelib name without 'Xm' before the first '_' and 'A2' before 'Xh'
+    (Pw30rBsovXm_TcimA2Xhfcx_Isrc -> Pw30rBsov_TcimXhfcx_Isrc)."""
+    head, _, rest = name.partition('_')
+    if head.endswith('Xm'):
+        head = head[:-2]
+    return head + '_' + rest.replace('A2Xh', 'Xh', 1) if rest else head
+
+
 def main():
     out = os.path.abspath(sys.argv[1])
-    names = sys.argv[2:] or open(ROOT + '/build-local/g4/ca21.txt').read().split()
     lib = PipelineLib(LIB)
+    warm = set(open(ROOT + '/build-local/g4/ca21.txt').read().split())
+    # default: the 21 named pipelines CA asked for, and every variant for the
+    # render target formats CA uses on this display (b3a8, w30r) and BGRA
+    names = sys.argv[2:] or sorted(warm | {n for n in lib.pipelines if n.startswith(PACK_FORMATS)})
     os.makedirs(out, exist_ok=True)
     os.makedirs(WORK, exist_ok=True)
     pairs, pack = {}, {}
@@ -61,12 +77,17 @@ def main():
                                 cpath(w), cpath(w + '/vert.bc'), cpath(w + '/frag.bc')],
                                capture_output=True, text=True)
             if r.returncode:
-                sys.exit('%s: air2ir3 failed: %s' % (name, r.stderr[-400:]))
+                # skip it (and every pipeline on the same pair): CA falls back to not drawing
+                print('%s: air2ir3 failed, skipped: %s' % (name, r.stderr.strip()[-300:]), file=sys.stderr)
+                pairs[key] = None
+                continue
             for f in ('vs.nir', 'fs.nir', 'vs.const', 'fs.const'):
                 if os.path.exists('%s/%s' % (w, f)):
                     shutil.copy('%s/%s' % (w, f), '%s/p%d.%s' % (out, n, f))
             print('pair %d: %s + %s' % (n, vf[0], vf[1]), file=sys.stderr)
         n = pairs[key]
+        if n is None:
+            continue
         bind = json.load(open('%s/p%d/bind.json' % (WORK, n)))
         st = pipeline_state(lib, name)
         colors = []
@@ -75,7 +96,7 @@ def main():
             e.update({COLOR_KEYS[k]: v for k, v in c.items() if k < len(COLOR_KEYS)})
             colors.append(e)
         pack[name] = {
-            'pair': n, 'functions': vf, 'vs': bind['vs'], 'fs': bind['fs'], 'varyings': bind['varyings'],
+            'pair': n, 'functions': vf, 'key': label_key(name), 'warm': name in warm, 'vs': bind['vs'], 'fs': bind['fs'], 'varyings': bind['varyings'],
             'attributes': [{'index': a.get(0, 0), 'format': a.get(1, 0), 'offset': a.get(2, 0),
                             'buffer': a.get(3, 0)} for a in st['attributes']],
             # layout items are indexed by buffer slot; key 0 is the step function (1 per vertex)
