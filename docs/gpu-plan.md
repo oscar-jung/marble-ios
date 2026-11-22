@@ -150,3 +150,13 @@ G0 ─┬─ G1 (커널 Adreno) ── G2 (user client + Mesa) ──┐
 - `marblegpu=1`은 끝나면 CM3를 다시 리셋 (GX는 켜진 채)
 - 다음 (G1 4단계): SQE(`a730_sqe.fw`)를 GPU 메모리에 올리고 CP 시작 → 링버퍼에 NOP + 메모리 쓰기 → zap (`CP_SET_SECURE_MODE`) → GPU용 SMMU 컨텍스트(스트림 0, gfx3d_user)도 필요
 
+### 2026-11-22 — G1 4단계 (XNU 1014): CP 기동 — 진행 중 ⚠️ (`build-local/logs/cp-1..5.log`)
+
+- `xnu/marble-patches/1014-marble-cp-bringup.patch` (1013 위에): GPU 스트림 0을 GMU와 같은 CB 21에 (SMR 22), GPU VA 0x40000000 링 32 KiB / 0x40008000 scratch / 0x40010000 SQE (파일 첫 dword 제외, Linux `adreno_fw_create_bo`), hw_init의 a7xx 필수 부분, CP_SQE_CNTL, `CP_THREAD_CONTROL` + `CP_ME_INIT` (빈 power-up 리스트), `CP_MEM_WRITE` 시험, `CP_SET_SECURE_MODE 0`(zap) 후 재시험. `sweet_usb_log_ready()` 추가: GPU 코드가 USB 로그 연결을 기다리고 `@` 체크포인트마다 60 ms 쉼 (멈춰도 로그가 남게)
+- cp-1/2: 로그 0바이트, 폰 응답 없음 → 원인은 USB 연결 전에 일어난 패닉이었음 (cp-3에서 확인)
+- cp-3: **kernel data abort** — GMU 부팅·GX 켜진 뒤 SMMU `SMR(23)` 읽기 (GR0 0x85c)에서 외부 abort. CB 레지스터와 sGFSR는 계속 읽힘 → **GMU/GPU 스트림 SMR/S2CR를 처음 SMMU 설정 때 둘 다 쓰고, GPU 버퍼도 그때 매핑**하도록 변경
+- cp-4: SQE 시작됨 (`RBBM_STATUS` 0x00c00015) → SMMU **권한 폴트, 명령어 페치 0x40010000** (SQE; APRIV로 CP가 특권 페치) → SQE 매핑을 AP=00(특권 전용)으로. ME_INIT은 rptr 0/10에서 멈춤, CP_INTERRUPT_STATUS 0x80
+- cp-5: SMMU 폴트 없이 SQE 실행 → **`CP_SQE_CNTL = 1` 후 수 ms 안에 폰 전체 리셋** (패닉 로그 없음, USB I/O 에러, Android로 부팅). 폴트 때는 리셋이 없었으니 SQE가 더 진행해서 하드웨어/TZ 리셋을 부른 것으로 보임
+  - 후보: 보안 모드(SECVID_TRUST 1) 상태의 CP 접근이 XPU 위반을 일으킴 / Linux hw_init에서 생략한 부분 (CP_PROTECT, hwcg, RBBM_INT_0_MASK, power-up 리스트, LPAC/BV 설정) / 다운스트림 kgsl gen7의 시작 순서 차이
+  - 다음: 다운스트림 kgsl `gen7_hw_init` / `gen7_rb_start` / `gen7_gmu` 순서와 비교, Linux hw_init 생략분을 단계적으로 추가하며 재시험
+

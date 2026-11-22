@@ -1,0 +1,345 @@
+--- a/bsd/dev/sweet_usb.c	2026-11-22 11:09:13
++++ b/bsd/dev/sweet_usb.c	2026-11-22 11:09:13
+@@ -1134,4 +1134,11 @@
+ 		thread_deallocate(thread);
+ 	}
+ }
++/* marble: has a host configured the log device (marble_gpu waits for it so a hang still shows its log) */
++int sweet_usb_log_ready(void);
++int
++sweet_usb_log_ready(void)
++{
++	return ud.configured ? 1 : 0;
++}
+ #endif /* ARM64_BOARD_CONFIG_SWEET */
+--- a/bsd/dev/marble_gpu.c
++++ b/bsd/dev/marble_gpu.c
+@@ -19,7 +19,9 @@
+  *   6. HFI as a6xx_hfi.c: queue table, perf table (RPMh ARC votes from
+  *      AOP's cmd-db and the DT GPU levels), A730 bw table, core fw start,
+  *      start; then OOB GPU_SET, after which the GMU powers GX
+- * SQE and the CP come in later steps.
++ *   7. CP: GPU stream 0 on the same SMMU context, SQE firmware, ring,
++ *      hw_init (a7xx subset), CP_ME_INIT, a CP_MEM_WRITE test, then
++ *      CP_SET_SECURE_MODE 0 (the zap shader) and the same test again
+  *
+  * Register offsets: Linux drivers/clk/qcom/gpucc-sm8450.c, gcc-sm8450.c,
+  * gdsc.c, drivers/gpu/drm/msm/adreno/a6xx_gmu.c and a6xx_gmu.xml (ukee's
+@@ -41,7 +43,11 @@
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
+ extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ void marble_gpu_probe(void);
++extern int sweet_usb_log_ready(void);
+ 
++/* Checkpoint: print, then give the USB log thread time to send it (a bus hang stops everything). */
++#define MARK(...) do { printf("MARBLE GPU: @ " __VA_ARGS__); delay(60 * 1000); } while (0)
++
+ #define GCC_BASE		0x00100000UL
+ #define GPUCC_BASE		0x03d90000UL
+ #define GPU_BASE		0x03d00000UL	/* kgsl_3d0_reg_memory; GMU regs are relative to it */
+@@ -392,6 +398,14 @@
+ #define GMU_VA_LOG		0x60004000u
+ #define GMU_VA_HFI		0x60008000u
+ #define GMU_VA_DEBUG		0x60400000u
++/* GPU buffers (CP bring-up), same block and page tables */
++#define GPU_SID			0x0u
++#define GM_RING			0x030000u
++#define GM_SCRATCH		0x038000u
++#define GM_SQE			0x040000u
++#define GPU_VA_RING		0x40000000u
++#define GPU_VA_SCRATCH		0x40008000u
++#define GPU_VA_SQE		0x40010000u
+ 
+ static vm_offset_t smmu, smmu_cb, gm;
+ static uint64_t gm_pa;
+@@ -458,7 +472,7 @@
+ 
+ 	/* What the boot chain left: valid SMRs and the context banks they use. */
+ 	uint8_t cb_used[128] = { 0 };
+-	int smr_free = -1;
++	int smr_free = -1, smr_free2 = -1;
+ 	for (uint32_t i = 0; i < nsmr; i++) {
+ 		uint32_t smr = rd(smmu, SMMU_SMR(i)), s2cr = rd(smmu, SMMU_S2CR(i));
+ 		if (smr & (1u << 31)) {
+@@ -467,12 +481,13 @@
+ 			if (((s2cr >> 16) & 3) == 0) {
+ 				cb_used[s2cr & 0xff] = 1;
+ 			}
+-			if ((smr & 0x7fff) == GMU_SID) {
++			if ((smr & 0x7fff) == GMU_SID || (smr & 0x7fff) == GPU_SID) {
+ 				printf("MARBLE GPU: smmu: stream %x already routed, stopping\n", GMU_SID);
+ 				return -1;
+ 			}
+ 		} else {
+-			smr_free = (int)i;      /* highest free */
++			smr_free2 = smr_free;
++			smr_free = (int)i;      /* highest free, and the one above it */
+ 		}
+ 	}
+ 	for (int n = (int)ncb - 1; n >= 0; n--) {
+@@ -485,7 +500,7 @@
+ 		}
+ 	}
+ 	printf("MARBLE GPU: smmu: free smr %d, free cb %d\n", smr_free, gmu_cb);
+-	if (smr_free < 0 || gmu_cb < 0) {
++	if (smr_free < 0 || smr_free2 < 0 || gmu_cb < 0) {
+ 		return -1;
+ 	}
+ 
+@@ -498,7 +513,9 @@
+ 	gm_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)gm));
+ 	if (gm_map(GMU_VA_ICACHE, GM_ICACHE, GMU_ICACHE_SIZE, 1) || gm_map(GMU_VA_DUMMY, GM_DUMMY, 0x4000, 0) ||
+ 	    gm_map(GMU_VA_LOG, GM_LOG, 0x4000, 0) || gm_map(GMU_VA_HFI, GM_HFI, 0x4000, 0) ||
+-	    gm_map(GMU_VA_DEBUG, GM_DEBUG, 0x7000, 0)) {
++	    gm_map(GMU_VA_DEBUG, GM_DEBUG, 0x7000, 0) ||
++	    gm_map(GPU_VA_RING, GM_RING, 0x8000, 0) || gm_map(GPU_VA_SCRATCH, GM_SCRATCH, 0x1000, 0) ||
++	    gm_map(GPU_VA_SQE, GM_SQE, 0x20000, 1 /* CP fetches SQE privileged (APRIV): cp-4 permission fault */)) {
+ 		printf("MARBLE GPU: gmu page tables: out of level-3 tables\n");
+ 		return -1;
+ 	}
+@@ -524,6 +541,14 @@
+ 	wr(cb, CB_SCTLR, (1u << 6) | (1u << 5) | (1u << 2) | (1u << 1) | 1u);  /* CFIE CFRE AFE TRE M */
+ 	wr(smmu, SMMU_S2CR(smr_free), (uint32_t)gmu_cb);       /* type 0: translate */
+ 	wr(smmu, SMMU_SMR(smr_free), (1u << 31) | (GMU_SID_MASK << 16) | GMU_SID);
++	/*
++	 * The GPU's stream too, now: once the GMU runs and GX is on, reading the
++	 * SMR/S2CR area (GR0 0x800+) takes an external abort (cp-3), while the
++	 * context bank registers stay readable.
++	 */
++	wr(smmu, SMMU_S2CR(smr_free2), (uint32_t)gmu_cb);
++	wr(smmu, SMMU_SMR(smr_free2), (1u << 31) | (GMU_SID_MASK << 16) | GPU_SID);
++	printf("MARBLE GPU: smmu: stream %x (gpu) -> smr %d -> cb %d\n", GPU_SID, smr_free2, gmu_cb);
+ 	printf("MARBLE GPU: smmu: stream %x -> smr %d -> cb %d (sctlr %08x tcr %08x ttbr0 %llx)\n",
+ 	    GMU_SID, smr_free, gmu_cb, rd(cb, CB_SCTLR), rd(cb, CB_TCR), *(volatile uint64_t *)(cb + CB_TTBR0));
+ 	return 0;
+@@ -1056,8 +1081,208 @@
+ 	printf("MARBLE GPU: GX ON - rbbm_status %08x int0 %08x cp_sqe_base %08x\n", rd(gpu, 0x210 << 2), rd(gpu, 0x201 << 2),
+ 	    rd(gpu, 0x830 << 2));
+ 	return 0;
++}
++
++/* ---- 8. CP bring-up (a6xx_gpu.c hw_init, a6xx_ucode_load, a7xx_cp_init, zap) ---- */
++
++/*
++ * The GPU (kgsl-smmu stream 0, gfx3d_user, mask 0x400) shares the GMU's
++ * context bank: one more SMR/S2CR pointing at cb gmu_cb. Kernel-only
++ * submissions, no per-process page tables (CP_SMMU_TABLE_UPDATE) yet.
++ * GPU VA 0x40000000: ring (32 KiB), 0x40008000: scratch (rptr shadows,
++ * test targets, empty power-up register list), 0x40010000: SQE firmware.
++ */
++#define RING_DW			(0x8000 / 4)
++
++#define R_GBIF_HALT		0x3c45
++#define R_RBBM_GBIF_HALT	0x0016
++#define R_RBBM_GBIF_QOS		0x0011
++#define R_RBBM_STATUS		0x0210
++#define R_RBBM_INT_0_STATUS	0x0201
++#define R_SECVID_TSB_CNTL	0xf803
++#define R_SECVID_TSB_BASE	0xf800
++#define R_SECVID_TSB_SIZE	0xf802
++#define R_SECVID_TRUST_CNTL	0xf400
++#define R_UCHE_TRAP_BASE	0x0e09
++#define R_UCHE_WRITE_THRU	0x0e07
++#define R_UCHE_CACHE_WAYS	0x0e17
++#define R_UCHE_CLIENT_PF	0x0e19
++#define R_UCHE_GBIF_GX		0x0e3a
++#define R_UCHE_CMDQ_CONFIG	0x0e3c
++#define R_CP_AHB_CNTL		0x098d
++#define R_CP_APRIV_CNTL		0x0844
++#define R_CP_BV_APRIV_CNTL	0x0ad0
++#define R_CP_LPAC_APRIV_CNTL	0x0b31
++#define R_RB_CMP_DBG_ECO	0x8e28
++#define R_CP_SQE_INSTR_BASE	0x0830
++#define R_CP_RB_BASE		0x0800
++#define R_CP_RB_CNTL		0x0802
++#define R_CP_RB_RPTR_ADDR	0x0804
++#define R_CP_BV_RB_RPTR_ADDR	0x0a98
++#define R_CP_SQE_CNTL		0x0808
++#define R_CP_RB_RPTR		0x0806
++#define R_CP_RB_WPTR		0x0807
++#define R_CP_HW_FAULT		0x0821
++#define R_CP_INTERRUPT_STATUS	0x0823
++
++#define CP_NOP			0x10
++#define CP_THREAD_CONTROL	0x17
++#define CP_MEM_WRITE		0x3d
++#define CP_ME_INIT		0x48
++#define CP_SET_SECURE_MODE	0x66
++
++static uint32_t ring_w;
++
++static inline void gpu_wr(uint32_t dw, uint32_t v) { wr(gpu, dw << 2, v); }
++static inline uint32_t gpu_rd(uint32_t dw) { return rd(gpu, dw << 2); }
++static inline void gpu_wr64(uint32_t dw, uint64_t v) { gpu_wr(dw, (uint32_t)v); gpu_wr(dw + 1, (uint32_t)(v >> 32)); }
++
++static uint32_t
++pm4_parity(uint32_t v)
++{
++	return (0x9669u >> (0xf & (v ^ (v >> 4) ^ (v >> 8) ^ (v >> 12) ^ (v >> 16) ^ (v >> 20) ^ (v >> 24) ^ (v >> 28)))) & 1;
+ }
+ 
++static void
++ring_out(uint32_t v)
++{
++	((volatile uint32_t *)(gm + GM_RING))[ring_w] = v;
++	ring_w = (ring_w + 1) % RING_DW;
++}
++
++static void
++ring_pkt7(uint32_t op, uint32_t cnt)
++{
++	ring_out(0x70000000u | cnt | pm4_parity(cnt) << 15 | (op & 0x7f) << 16 | pm4_parity(op) << 23);
++}
++
++/* Kick the ring and wait for the CP to drain it and the GPU to go idle. */
++static int
++ring_flush_wait(const char *what)
++{
++	FlushPoC_DcacheRegion(gm + GM_RING, 0x8000);
++	gpu_wr(R_CP_RB_WPTR, ring_w);
++	uint32_t t, rptr = 0, st = 0;
++	for (t = 0; t < 500000; t += 10) {
++		rptr = gpu_rd(R_CP_RB_RPTR);
++		st = gpu_rd(R_RBBM_STATUS);
++		if (rptr == ring_w && !(st & ~(1u << 23 /* CP_AHB_BUSY_CX_MASTER */))) {
++			break;
++		}
++		delay(10);
++	}
++	int ok = rptr == ring_w;
++	printf("MARBLE GPU: cp %s: %s after %u us, rptr/wptr %u/%u rbbm %08x int0 %08x hw_fault %08x cp_int %08x\n", what,
++	    ok ? "done" : "TIMEOUT", t, rptr, ring_w, st, gpu_rd(R_RBBM_INT_0_STATUS), gpu_rd(R_CP_HW_FAULT),
++	    gpu_rd(R_CP_INTERRUPT_STATUS));
++	return ok ? 0 : -1;
++}
++
++static int
++mem_write_test(uint32_t off, uint32_t val, const char *what)
++{
++	volatile uint32_t *s = (volatile uint32_t *)(gm + GM_SCRATCH + off);
++	*s = 0;
++	FlushPoC_DcacheRegion(gm + GM_SCRATCH + off, 64);
++	ring_pkt7(CP_MEM_WRITE, 3);
++	ring_out(GPU_VA_SCRATCH + off);
++	ring_out(0);
++	ring_out(val);
++	int r = ring_flush_wait(what);
++	FlushPoC_DcacheRegion(gm + GM_SCRATCH + off, 64);
++	printf("MARBLE GPU: %s: memory at gpu va %x = %08x (want %08x)%s\n", what, GPU_VA_SCRATCH + off, *s, val,
++	    *s == val ? " - GPU WROTE MEMORY" : "");
++	return r || *s != val ? -1 : 0;
++}
++
++static int
++cp_bringup(const uint8_t *sqe, uint32_t sqe_len)
++{
++	MARK("cp bring-up\n");
++	if (sqe_len < 8 || sqe_len - 4 > 0x20000) {
++		printf("MARBLE GPU: cp: bad sqe size\n");
++		return -1;
++	}
++	/* adreno_fw_create_bo: the first dword of the file is not part of the image */
++	memcpy((void *)(gm + GM_SQE), sqe + 4, sqe_len - 4);
++	memset((void *)(gm + GM_RING), 0, 0x8000);
++	memset((void *)(gm + GM_SCRATCH), 0, 0x1000);
++	CleanPoC_DcacheRegion(gm, GM_SIZE);
++	printf("MARBLE GPU: cp: sqe %u B (first dword %08x) at gpu va %x, ring %x, scratch %x\n", sqe_len - 4,
++	    le32(sqe + 4), GPU_VA_SQE, GPU_VA_RING, GPU_VA_SCRATCH);
++
++	/* hw_init, the parts a CP ring needs (a7xx paths) */
++	MARK("gbif halt\n");
++	gpu_wr(R_GBIF_HALT, 0);
++	(void)gpu_rd(R_GBIF_HALT);
++	gpu_wr(R_RBBM_GBIF_HALT, 0);
++	(void)gpu_rd(R_RBBM_GBIF_HALT);
++	MARK("secvid tsb\n");
++	gpu_wr(R_SECVID_TSB_CNTL, 0);
++	gpu_wr64(R_SECVID_TSB_BASE, 0);
++	gpu_wr(R_SECVID_TSB_SIZE, 0);
++	MARK("qos/uche\n");
++	gpu_wr(R_RBBM_GBIF_QOS, 0x2120212);
++	gpu_wr(R_UCHE_GBIF_GX, 0x10240e0);
++	gpu_wr64(R_UCHE_TRAP_BASE, 0x1fffffffff000ULL);
++	gpu_wr64(R_UCHE_WRITE_THRU, 0x1fffffffff000ULL);
++	gpu_wr(R_UCHE_CACHE_WAYS, 1u << 23);
++	MARK("cp ahb/apriv\n");
++	gpu_wr(R_CP_AHB_CNTL, 1);
++	gpu_wr(R_UCHE_CLIENT_PF, (1u << 7) | 1);
++	gpu_wr(R_UCHE_CMDQ_CONFIG, 6u << 16 | 6u << 12 | 9u << 8 | (1u << 3) | (1u << 2) | 2);
++	gpu_wr(R_CP_APRIV_CNTL, 0x6f);
++	gpu_wr(R_CP_BV_APRIV_CNTL, 0x0f);
++	gpu_wr(R_CP_LPAC_APRIV_CNTL, 0x0f);
++	MARK("rb cmp eco\n");
++	gpu_wr(R_RB_CMP_DBG_ECO, gpu_rd(R_RB_CMP_DBG_ECO) | (1u << 11));
++
++	MARK("cp ring regs\n");
++	gpu_wr64(R_CP_SQE_INSTR_BASE, GPU_VA_SQE);
++	gpu_wr64(R_CP_RB_BASE, GPU_VA_RING);
++	gpu_wr(R_CP_RB_CNTL, 12u | 2u << 8);    /* BUFSZ log2(32K/8), BLKSZ log2(32/8) */
++	gpu_wr64(R_CP_RB_RPTR_ADDR, GPU_VA_SCRATCH);
++	gpu_wr64(R_CP_BV_RB_RPTR_ADDR, GPU_VA_SCRATCH + 0x10);
++	gpu_wr(R_CP_RB_WPTR, 0);
++	ring_w = 0;
++	printf("MARBLE GPU: cp: before start rbbm %08x rptr %u secvid_trust %08x\n", gpu_rd(R_RBBM_STATUS),
++	    gpu_rd(R_CP_RB_RPTR), gpu_rd(R_SECVID_TRUST_CNTL));
++	MARK("sqe start\n");
++	gpu_wr(R_CP_SQE_CNTL, 1);
++	MARK("sqe started, rbbm %08x\n", gpu_rd(R_RBBM_STATUS));
++
++	/* a7xx_cp_init */
++	ring_pkt7(CP_THREAD_CONTROL, 1);
++	ring_out(1u << 27);
++	ring_pkt7(CP_ME_INIT, 7);
++	ring_out((1u << 0) | (1u << 1) | (1u << 3) | (1u << 6) | (1u << 8));
++	ring_out(0x00000003);
++	ring_out(0x20000000);
++	ring_out(0x00000002);
++	ring_out(GPU_VA_SCRATCH + 0x400);       /* power-up register list: zeroed = empty */
++	ring_out(0);
++	ring_out(1u << 31);
++	if (ring_flush_wait("ME_INIT")) {
++		smmu_fault_report("after ME_INIT");
++		return -1;
++	}
++	if (mem_write_test(0x100, 0xdeadbeef, "CP_MEM_WRITE (secure mode)")) {
++		smmu_fault_report("after mem write");
++		return -1;
++	}
++	/* zap: leave secure mode through the shader TZ authenticated (hw_init) */
++	ring_pkt7(CP_SET_SECURE_MODE, 1);
++	ring_out(0);
++	if (ring_flush_wait("SET_SECURE_MODE 0 (zap)")) {
++		smmu_fault_report("after zap");
++		return -1;
++	}
++	printf("MARBLE GPU: after zap: secvid_trust_cntl %08x\n", gpu_rd(R_SECVID_TRUST_CNTL));
++	int r = mem_write_test(0x200, 0xcafef00d, "CP_MEM_WRITE (non-secure)");
++	smmu_fault_report("after cp test");
++	return r;
++}
++
+ void
+ marble_gpu_probe(void)
+ {
+@@ -1075,6 +1300,12 @@
+ 		printf("MARBLE GPU: no /arm-io/marble-gpu firmware in the ADT (mkadt_marble.py --gpu-fw)\n");
+ 		return;
+ 	}
++	/* The log reaches the host only once it has configured us: wait, so a hang below is still visible. */
++	for (int i = 0; i < 300 && !sweet_usb_log_ready(); i++) {
++		delay(50 * 1000);
++	}
++	delay(500 * 1000);
++	printf("MARBLE GPU: usb log %s\n", sweet_usb_log_ready() ? "ready" : "NOT configured (output may be lost on a hang)");
+ 	printf("MARBLE GPU: firmware zap %u B, gmu %u B, sqe %u B\n", zap_len, gmu_len, sqe_len);
+ 
+ 	int z = zap_load(zap, zap_len);
+@@ -1108,6 +1339,8 @@
+ 	int g = h ? -1 : gx_on();
+ 	printf("MARBLE GPU: step 3b (GX on) %s\n", h ? "skipped" : g ? "FAILED" : "done");
+ 	smmu_fault_report("after step 3");
++	int c = g ? -1 : cp_bringup(sqe, sqe_len);
++	printf("MARBLE GPU: step 4 (CP + zap) %s\n", g ? "skipped" : c ? "FAILED" : "done");
+ 	if (on < 2) {
+ 		/* marblegpu=1: put the CM3 back in reset (nothing serves it yet); =2 leaves it running */
+ 		gmu_wr(GMU_CM3_SYSRESET, 1);
