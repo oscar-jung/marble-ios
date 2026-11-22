@@ -28,19 +28,45 @@
 #include "drm-uapi/msm_drm.h"
 
 #define MARBLE_CHIP_ID 0x07030002ULL
-#define MAX_BOS 1024
+#define MAX_BOS 4096
 
 static io_connect_t conn;
 /* gallium calls in from several threads (submit queue, transfers) */
 static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
 static int fake_fd = -1;
 static uint32_t last_fence;
-static struct {
+void marbledrm_log(const char *fmt, ...);
+
+static struct mbo {
    uint64_t size, va;
    uint32_t khandle;   /* kernel BO handle (map type) */
    void *map;
+   uint8_t used, imported;
 } bo[MAX_BOS];
-static unsigned nbo = 1; /* GEM handle 0 is invalid */
+static unsigned nbo = 1; /* slots ever used; GEM handle 0 is invalid */
+static unsigned live, peak;
+
+/* a free GEM handle (closed ones are reused), or 0 */
+static unsigned
+slot_new(void)
+{
+   for (unsigned h = 1; h < MAX_BOS; h++) {
+      if (!bo[h].used) {
+         if (h >= nbo)
+            nbo = h + 1;
+         if (++live > peak && (peak = live) % 256 == 0)
+            marbledrm_log("marbledrm: %u buffer objects\n", peak);
+         return h;
+      }
+   }
+   return 0;
+}
+
+static int
+valid(unsigned h)
+{
+   return h && h < nbo && bo[h].used;
+}
 
 void marbledrm_log(const char *fmt, ...);
 void *marbledrm_mmap(int fd, uint64_t offset, size_t size);
@@ -157,29 +183,29 @@ get_param(struct drm_msm_param *p)
 static int
 gem_new(struct drm_msm_gem_new *r)
 {
-   if (nbo >= MAX_BOS)
+   unsigned h = slot_new();
+   if (!h)
       return -ENOMEM;
    uint64_t in[2] = { r->size, 0 }, out[2];
    uint32_t n = 2;
    kern_return_t kr = IOConnectCallScalarMethod(conn, 1, in, 2, out, &n);
    if (kr != KERN_SUCCESS) {
       marbledrm_log("marbledrm: GEM_NEW %llu bytes failed (%#x)\n", (unsigned long long)r->size, kr);
+      live--;
       return -ENOMEM;
    }
-   bo[nbo].size = r->size;
-   bo[nbo].khandle = (uint32_t)out[0];
-   bo[nbo].va = out[1];
-   if (nbo <= 8)
-      marbledrm_log("marbledrm: GEM_NEW %u: %llu bytes at gpu va %#llx (kernel bo %u)\n", nbo,
+   bo[h] = (struct mbo){ .size = r->size, .khandle = (uint32_t)out[0], .va = out[1], .used = 1 };
+   if (h <= 8)
+      marbledrm_log("marbledrm: GEM_NEW %u: %llu bytes at gpu va %#llx (kernel bo %u)\n", h,
                     (unsigned long long)r->size, (unsigned long long)out[1], (unsigned)out[0]);
-   r->handle = nbo++;
+   r->handle = h;
    return 0;
 }
 
 static int
 gem_info(struct drm_msm_gem_info *r)
 {
-   if (!r->handle || r->handle >= nbo)
+   if (!valid(r->handle))
       return -EINVAL;
    switch (r->info) {
    case MSM_INFO_GET_OFFSET: r->value = (uint64_t)r->handle << 12; return 0;
@@ -200,7 +226,7 @@ gem_submit(struct drm_msm_gem_submit *r)
       if (cmds[i].type != MSM_SUBMIT_CMD_BUF)
          continue;
       uint32_t h = bos[cmds[i].submit_idx].handle;
-      if (!h || h >= nbo)
+      if (!valid(h))
          return -EINVAL;
       uint64_t va = bo[h].va + cmds[i].submit_offset;
       uint32_t dw = cmds[i].size / 4;
@@ -290,13 +316,34 @@ drmCommandWrite(int fd, unsigned long idx, void *data, unsigned long size)
    }
 }
 
+/*
+ * Mesa closes a handle once the GPU is done with it and its mapping is gone
+ * (fd_bo_fini: munmap, then close). Imported memory stays the task's.
+ */
+static int
+gem_close(uint32_t h)
+{
+   pthread_mutex_lock(&lock);
+   int r = -EINVAL;
+   if (valid(h)) {
+      uint64_t in = bo[h].khandle;
+      kern_return_t kr = IOConnectCallScalarMethod(conn, 6, &in, 1, NULL, NULL);
+      if (kr != KERN_SUCCESS)
+         marbledrm_log("marbledrm: free of bo %u (kernel %u) failed (%#x)\n", h, bo[h].khandle, kr);
+      memset(&bo[h], 0, sizeof(bo[h]));
+      live--;
+      r = 0;
+   }
+   pthread_mutex_unlock(&lock);
+   return r;
+}
+
 int
 drmIoctl(int fd, unsigned long request, void *arg)
 {
    (void)fd;
-   (void)arg;
    if (request == DRM_IOCTL_GEM_CLOSE)
-      return 0; /* not freed: the service has no free yet */
+      return gem_close(((struct drm_gem_close *)arg)->handle);
    marbledrm_log("marbledrm: unhandled ioctl %#lx\n", request);
    errno = EINVAL;
    return -1;
@@ -319,7 +366,7 @@ static void *
 mmap_locked(uint64_t offset)
 {
    uint32_t h = (uint32_t)(offset >> 12);
-   if (!h || h >= nbo) {
+   if (!valid(h)) {
       marbledrm_log("marbledrm: mmap of unknown offset %#llx\n", (unsigned long long)offset);
       return (void *)-1;
    }
@@ -345,14 +392,15 @@ marbledrm_import(void *ptr, size_t size)
    int r = -1;
    uint64_t in[2] = { (uint64_t)(uintptr_t)ptr, size }, out[2];
    uint32_t n = 2;
-   kern_return_t kr = nbo < MAX_BOS ? IOConnectCallScalarMethod(conn, 5, in, 2, out, &n) : KERN_RESOURCE_SHORTAGE;
+   unsigned h = slot_new();
+   kern_return_t kr = h ? IOConnectCallScalarMethod(conn, 5, in, 2, out, &n) : KERN_RESOURCE_SHORTAGE;
    if (kr == KERN_SUCCESS) {
-      bo[nbo].size = size;
-      bo[nbo].khandle = (uint32_t)out[0];
-      bo[nbo].va = out[1];
-      bo[nbo].map = ptr;
-      r = TOKEN_BASE + (int)nbo++;
+      bo[h] = (struct mbo){ .size = size, .khandle = (uint32_t)out[0], .va = out[1], .map = ptr, .used = 1,
+                               .imported = 1 };
+      r = TOKEN_BASE + (int)h;
    } else {
+      if (h)
+         live--;
       marbledrm_log("marbledrm: import of %p+%zu failed (%#x)\n", ptr, size, kr);
    }
    pthread_mutex_unlock(&lock);
@@ -363,7 +411,7 @@ int
 marbledrm_import_size(int fd)
 {
    unsigned h = (unsigned)(fd - TOKEN_BASE);
-   return fd >= TOKEN_BASE && h < nbo ? (int)bo[h].size : -1;
+   return fd >= TOKEN_BASE && valid(h) ? (int)bo[h].size : -1;
 }
 
 int
@@ -371,7 +419,7 @@ drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *h)
 {
    (void)fd;
    unsigned g = (unsigned)(prime_fd - TOKEN_BASE);
-   if (prime_fd < TOKEN_BASE || g >= nbo)
+   if (prime_fd < TOKEN_BASE || !valid(g))
       return -EINVAL;
    *h = g;
    return 0;

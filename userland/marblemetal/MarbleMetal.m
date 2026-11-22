@@ -140,6 +140,14 @@ object_protocol(const char *t, char *clsname, size_t n)
 static void
 note(id self, SEL cmd, const char *what)
 {
+	/* each class/selector pair logs its first 3 calls: encoders run thousands a frame */
+	static uint8_t seen[8192];
+	uintptr_t k = ((uintptr_t)object_getClass(self) >> 4) * 31 + ((uintptr_t)(const void *)sel_getName(cmd) >> 3);
+	uint8_t *c = &seen[(k ^ (k >> 13)) & 8191];
+	if (*c >= 3) {
+		return;
+	}
+	(*c)++;
 	const char *t = (const char *)objc_getAssociatedObject(object_getClass(self), cmd);
 	lg("%s %c%s %s -> %s", class_getName(object_getClass(self)), object_isClass(self) ? '+' : '-',
 	    sel_getName(cmd), t ? t : "?", what);

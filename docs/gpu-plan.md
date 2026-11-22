@@ -408,3 +408,21 @@ R3(실제 MTLDevice)를 네 단계로 나눔:
   - **R3b-3** 커널 BO 해제·VA 재사용·큰 테이블 풀, 읽기 전용 import
   - 디스크립터 파이프라인(function constant 특수화)을 기기에서 air2nir로 컴파일, 또는 팩을 label 기준으로 확장
   - XR 형식 결정
+
+### 2026-11-22 — G5 R3b-3: 해제되는 GPU 버퍼 ✅ (`build-local/logs/gpufree-3.log`)
+
+- 커널 패치 1028:
+  - GPU VA를 64 KiB 단위 first-fit으로 할당하고 해제함. 2–3 GiB 전체에 쓸 페이지 테이블(L2 + L3 512장)을 미리 확보
+  - BO 슬롯 4096개를 재사용. 메모리는 `kmem_alloc`(비연속), 소유자 검사
+  - 선택자 6으로 BO 해제, `clientClose` 때 그 클라이언트의 BO 모두 해제
+  - 읽기 전용 import 허용, 해제 때 wiring 반환
+  - 캐시 flush는 CPU가 매핑했거나 import한 BO만
+- marbledrm: GEM 핸들 재사용, `GEM_CLOSE` → 커널 해제
+- MarbleMetal: 프로브 로그는 클래스/선택자당 처음 3번만 (로그가 1 MB에서 잘려 첫 프레임 뒤가 안 보였음)
+- 결과:
+  - import 실패와 `kIOReturnNoMemory` 사라짐, 패닉 없음
+  - tds4 4096 초록
+  - backboardd가 로그 끝까지 계속 동작, BO 최대 256개(약 60 MB)에서 유지
+- 남은 것:
+  - `newLinearTextureWithDescriptor`의 offset 0x100(페이지 정렬 아님) → winsys offset 필요
+  - XR 형식 550/554, 형식 23(R16Uint), 43(BGR5A1)
