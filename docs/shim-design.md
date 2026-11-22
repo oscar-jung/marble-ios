@@ -648,3 +648,13 @@ ios-sweet 패치를 적용한 트리(`xnu-8796.141.3` + 0001–0081 + 1000)를 �
   3. **GENI SPI 드라이버** (폴링, FIFO 모드): Linux `spi-geni-qcom.c` 참고
   4. **Goodix BRL 프로토콜**: reset 시퀀스, 이벤트 레지스터 읽기(좌표/손가락 수), 인터럽트(gpio21) 대신 폴링부터 → `sweet_hid_touch()`로 전달 (SweetHIDTouch는 이미 backboardd에 열려 있음)
 
+### 2026-11-22 — 터치 1단계 (XNU 1018): 전원·핀·클럭·SE4까지, SPI는 GPI DMA 필요 ⚠️ (`build-local/logs/touch-1..5.log`)
+
+- `bsd/dev/marble_touch.c` (`sweet_touch_init()`이 marble에선 이것을 호출, `sweettouch=0`이면 끔). USB 로그 준비를 기다리고 `@` 체크포인트마다 80 ms
+- ✅ **RPMh 전원**: apps RSC DRV2 `0x17a20000` (+TCS `0xd00`), ID `0x20700` = **RSC v2.7** (v3 아님), cmd-db에서 `ldoc2` = `0x42c00`, `ldoc9` = `0x41400` → ACTIVE TCS0로 1800 mV / 3000 mV, HPM, enable — 세 명령 모두 완료 (`0x10101`)
+- ✅ **TLMM**: GPIO 타일은 **`0xf100000` + 0x1000×n** (downstream DT의 `0xf000000`은 1 MiB 아래부터라 그 주소로 읽으면 SoC 리셋, touch-1/2). gpio16–21 원래 값 0x1, 설정: 16–18 qup4, 19 qup4 + pull-up, 20 출력(리셋), 21 입력 pull-up
+- ✅ **SE4 클럭**: GCC 투표 `0x62008` bits 6/7/8/9/14, SE4 RCG `0x274e4` = XO, SE4 branch `0x274dc` = 0x4220 (켜짐)
+- ✅ **SE4 펌웨어**: `GENI_FW_REVISION_RO` = 0x102 (**protocol 1 = SPI**, 이미 올라와 있음), FIFO 16/16 words
+- ❌ **FIFO 모드 불가**: `GENI_IF_DISABLE_RO` = 1 (부트 체인이 SE4를 GSI 전용으로 설정). SPI 명령을 넣으면 `GENI_STATUS` 0x41(활성)인 채로 끝나지 않음 (touch-4). Linux처럼 `SE_FIFO_IF_DISABLE`(0x2008)을 지우려 하면 **data abort** (HLOS에서 접근 불가, touch-5)
+- → **다음**: QUP GPI DMA (`gpi_dma0` `0x900000`, gpii 12개, ee offset `0x10000`) 드라이버 + **apps SMMU** 스트림 `0x5b6`용 매핑 (kgsl-smmu 때와 같은 방식, Gunyah 아래 apps_smmu 동작 확인 필요). 그 위에서 GENI SPI (GSI 모드: TRE로 config/go/dma 명령) → Goodix Berlin-D 프로토콜(코드는 이미 작성: confirm `0x10000`, 버전 `0x10014`, IC info `0x10070`, 이벤트 폴링)
+

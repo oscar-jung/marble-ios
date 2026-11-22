@@ -1,0 +1,613 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -113,6 +113,7 @@
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/marble_gpu.c			standard
+ bsd/dev/marble_files.c			standard
++bsd/dev/marble_touch.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+--- a/bsd/dev/sweet_touch.c	2026-11-22 14:36:22
++++ b/bsd/dev/sweet_touch.c	2026-11-22 14:36:22
+@@ -638,6 +638,12 @@
+ void
+ sweet_touch_init(void)
+ {
++#if defined(SWEET_BOARD_MARBLE)
++	/* marble: GT9916S on GENI SPI (bsd/dev/marble_touch.c), not the sweet I2C path */
++	extern void marble_touch_init(void);
++	marble_touch_init();
++	return;
++#endif
+ 	int enabled = 1;
+ 	thread_t thread;
+ 	if (st.started) {
+--- /dev/null
++++ b/bsd/dev/marble_touch.c	2026-11-22 14:36:22
+@@ -0,0 +1,585 @@
++/*
++ * marble (POCO F5): Goodix GT9916S touch on QUP SE4 SPI, polled.
++ *
++ * From the marble DTBO (goodix,9916r-spi on qupv3_se4_spi):
++ *   SE4 spi@990000 (QUPv3_0), pins gpio16/17/18 + CS gpio19 (function qup4),
++ *   IRQ gpio21 (active low), reset gpio20, iovdd = L2C 1.8 V, avdd = L9C,
++ *   panel 1080 x 2400.
++ * Steps:
++ *   1. RPMh VRM votes for ldoc2 / ldoc9 through the apps RSC (DRV 2 at
++ *      0x17a20000, TCS at +0xd00, RSC v3 register layout from Linux
++ *      rpmh-rsc.c), addresses from AOP's cmd-db (0x80860000)
++ *   2. TLMM pin setup (0xf100000, 0x1000 per gpio) and the reset pulse
++ *   3. GCC votes for QUPv3 wrap0 (m/s AHB, core, core 2x) and SE4, SE4 clock
++ *      source at XO (gcc-sm8450.c)
++ *   4. GENI SPI in FIFO mode, polled (Linux qcom-geni-se.c, spi-geni-qcom.c),
++ *      mode 0, 8-bit words, SCLK = XO / 4 = 4.8 MHz
++ *   5. Goodix "Berlin-D" (Linux goodix_berlin_*.c, gt9916): read = 0xF1,
++ *      addr BE32, 3 dummy bytes; write = 0xF0, addr BE32; device confirm at
++ *      0x10000, firmware version 0x10014, IC info 0x10070 -> touch data
++ *      address; events polled while gpio21 is low, then the status cleared
++ * Touches go to sweet_hid_touch() in panel pixels (SweetHIDTouch maps them).
++ * Boot-arg sweettouch=0 disables it.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET) && defined(SWEET_BOARD_MARBLE)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <kern/thread.h>
++#include <kern/sched_prim.h>
++#include <machine/machine_routines.h>
++#include <pexpert/pexpert.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern void sweet_hid_touch(int finger, int down, int x, int y);
++void marble_touch_init(void);
++extern int sweet_usb_log_ready(void);
++
++/* Checkpoint: print, then give the USB log time to leave (a fatal access resets the SoC). */
++#define TMARK(...) do { printf("MARBLE TOUCH: @ " __VA_ARGS__); delay(80 * 1000); } while (0)
++
++static inline uint32_t mrd(vm_offset_t b, uint32_t o) { uint32_t v = *(volatile uint32_t *)(b + o); __builtin_arm_dmb(0xb); return v; }
++static inline void mwr(vm_offset_t b, uint32_t o, uint32_t v) { __builtin_arm_dmb(0xb); *(volatile uint32_t *)(b + o) = v; __builtin_arm_dsb(0xf); }
++
++static void
++msleep_(unsigned ms)
++{
++	static int chan;
++	uint64_t deadline;
++	clock_interval_to_deadline(ms, NSEC_PER_MSEC, &deadline);
++	(void)assert_wait_deadline(&chan, THREAD_UNINT, deadline);
++	thread_block(THREAD_CONTINUE_NULL);
++}
++
++/* ---- 1. RPMh VRM (PMIC LDOs) ---- */
++
++#define RSC_PA          0x17a20000u     /* apps_rsc drv-2 */
++#define RSC_TCS_OFF     0xd00u
++#define CMD_DB_PA       0x80860000u
++#define CMD_DB_SIZE     0x20000u
++#define TCS_STRIDE      672u
++#define ACTIVE_TCS      3u              /* DT tcs-config: ACTIVE 3, listed first */
++
++static vm_offset_t rsc, tcs, cmddb;
++static uint32_t r_wait, r_ctrl, r_stat, r_en, r_msgid, r_addr, r_data, r_cstat, r_cmdstride;
++
++static uint32_t
++cmddb_addr(const char *name)
++{
++	const volatile uint8_t *db = (const volatile uint8_t *)cmddb;
++	uint8_t id[8] = { 0 };
++	for (int k = 0; k < 8 && name[k]; k++) {
++		id[k] = (uint8_t)name[k];
++	}
++	for (int s = 0; s < 8; s++) {
++		const volatile uint8_t *h = db + 8 + 16 * s;
++		uint32_t hoff = h[2] | h[3] << 8, cnt = h[6] | h[7] << 8;
++		for (uint32_t e = 0; e < cnt; e++) {
++			const volatile uint8_t *ent = db + 144 + hoff + 24 * e;
++			if ((uintptr_t)(ent + 24) > (uintptr_t)db + CMD_DB_SIZE) {
++				break;
++			}
++			int m = 1;
++			for (int k = 0; k < 8 && m; k++) {
++				m = ent[k] == id[k];
++			}
++			if (m) {
++				return ent[16] | ent[17] << 8 | (uint32_t)ent[18] << 16 | (uint32_t)ent[19] << 24;
++			}
++		}
++	}
++	return 0;
++}
++
++static int
++rsc_wait(uint32_t off, uint32_t v)
++{
++	for (int i = 0; i < 1000; i++) {
++		if (mrd(tcs, off) == v) {
++			return 0;
++		}
++		delay(1);
++	}
++	return -1;
++}
++
++/* One ACTIVE (AMC) request: voltage, mode HPM (7), enable. Mirrors ios-sweet sweet_rpmh.c. */
++static int
++vreg_on(const char *res, uint32_t mv)
++{
++	uint32_t a = cmddb_addr(res);
++	if (!a || (a >> 16) != 4) {
++		printf("MARBLE TOUCH: %s: no VRM entry in cmd-db (%#x)\n", res, a);
++		return -1;
++	}
++	int t = -1;
++	for (uint32_t i = 0; i < ACTIVE_TCS && t < 0; i++) {
++		uint32_t b = i * TCS_STRIDE;
++		if (mrd(tcs, b + r_stat) && !mrd(tcs, b + r_ctrl) && !mrd(tcs, b + r_en) && !(mrd(tcs, 0x04) & (1u << i))) {
++			t = (int)i;
++		}
++	}
++	if (t < 0) {
++		printf("MARBLE TOUCH: %s: no free ACTIVE TCS\n", res);
++		return -1;
++	}
++	uint32_t b = (uint32_t)t * TCS_STRIDE, bit = 1u << t, irq_en = mrd(tcs, 0x00);
++	mwr(tcs, 0x00, irq_en & ~bit);
++	const uint32_t off[3] = { 0, 8, 4 }, val[3] = { mv, 7, 1 };
++	for (int c = 0; c < 3; c++) {
++		uint32_t cb = b + (uint32_t)c * r_cmdstride;
++		mwr(tcs, cb + r_msgid, 8u | (1u << 8) | (1u << 16));     /* len 8, response, write */
++		mwr(tcs, cb + r_addr, a + off[c]);
++		mwr(tcs, cb + r_data, val[c]);
++	}
++	mwr(tcs, b + r_wait, 7);
++	mwr(tcs, b + r_en, 7);
++	mwr(tcs, b + r_ctrl, 0);
++	mwr(tcs, b + r_ctrl, 1u << 16);                 /* AMC mode */
++	mwr(tcs, b + r_ctrl, (1u << 16) | (1u << 24));  /* trigger */
++	int done = 0;
++	uint32_t st[3] = { 0 };
++	for (int us = 0; us < 100000 && !done; us++) {
++		done = mrd(tcs, b + r_stat) != 0;
++		for (int c = 0; c < 3; c++) {
++			st[c] = mrd(tcs, b + (uint32_t)c * r_cmdstride + r_cstat);
++			done &= (st[c] & ((1u << 8) | (1u << 16))) == ((1u << 8) | (1u << 16));
++		}
++		if (!done) {
++			delay(1);
++		}
++	}
++	printf("MARBLE TOUCH: %s @%#x %u mV: TCS%d %s, cmd status %#x %#x %#x\n", res, a, mv, t,
++	    done ? "done" : "TIMEOUT", st[0], st[1], st[2]);
++	if (!done) {
++		return -1;
++	}
++	mwr(tcs, b + r_ctrl, 1u << 16);
++	mwr(tcs, b + r_ctrl, 0);
++	mwr(tcs, b + r_en, 0);
++	mwr(tcs, b + r_wait, 0);
++	mwr(tcs, 0x08, bit);
++	mwr(tcs, 0x00, irq_en);
++	return rsc_wait(b + r_en, 0);
++}
++
++static int
++power_on(void)
++{
++	rsc = ml_io_map(RSC_PA, 0x10000);
++	tcs = rsc + RSC_TCS_OFF;
++	cmddb = ml_io_map(CMD_DB_PA, CMD_DB_SIZE);
++	uint32_t id = mrd(rsc, 0), major = (id >> 16) & 0xff;
++	if (major >= 3) {
++		r_wait = 0x20; r_ctrl = 0x24; r_stat = 0x28; r_en = 0x2c;
++		r_msgid = 0x34; r_addr = 0x38; r_data = 0x3c; r_cstat = 0x40; r_cmdstride = 24;
++	} else {
++		r_wait = 0x10; r_ctrl = 0x14; r_stat = 0x18; r_en = 0x1c;
++		r_msgid = 0x30; r_addr = 0x34; r_data = 0x38; r_cstat = 0x3c; r_cmdstride = 20;
++	}
++	printf("MARBLE TOUCH: rsc id %#x (v%u), config %#x\n", id, major, mrd(rsc, 0x0c));
++	TMARK("vote ldoc2\n");
++	if (vreg_on("ldoc2", 1800)) {
++		return -1;
++	}
++	msleep_(3);
++	TMARK("vote ldoc9\n");
++	if (vreg_on("ldoc9", 3000)) {
++		return -1;
++	}
++	msleep_(15);
++	return 0;
++}
++
++/* ---- 2. TLMM ---- */
++
++#define TLMM_PA         0x0f100000u     /* GPIO tiles (upstream sm8450 tlmm); the DT range starts 1 MiB lower: touch-2 reset */
++#define GPIO_CFG(n)     (0x1000u * (n))
++#define GPIO_IO(n)      (0x1000u * (n) + 4u)
++#define GP_SPI0         16
++#define GP_CS           19
++#define GP_RST          20
++#define GP_IRQ          21
++
++static vm_offset_t tlmm;
++
++/* func, pull (0 none, 1 down, 3 up), drive mA, output enable */
++static void
++gpio_cfg(int n, uint32_t func, uint32_t pull, uint32_t ma, int oe)
++{
++	mwr(tlmm, GPIO_CFG(n), pull | func << 2 | (ma / 2 - 1) << 6 | (oe ? 1u << 9 : 0));
++}
++
++static void gpio_out(int n, int v) { mwr(tlmm, GPIO_IO(n), v ? 2 : 0); }
++static int gpio_in(int n) { return mrd(tlmm, GPIO_IO(n)) & 1; }
++
++/* ---- 3/4. SE4 clocks and GENI SPI ---- */
++
++#define GCC_PA          0x00100000u
++#define GCC_VOTE        0x62008u        /* bits 6 m_ahb, 7 s_ahb, 8 core, 9 core 2x, 14 s4 */
++#define GCC_S4_RCG      0x274e4u
++#define SE4_PA          0x00990000u
++
++#define SE_GENI_CGC_CTRL        0x28
++#define GENI_OUTPUT_CTRL        0x24
++#define GENI_FORCE_DEFAULT_REG  0x20
++#define GENI_SER_M_CLK_CFG      0x48
++#define GENI_FW_REVISION_RO     0x68
++#define SE_GENI_CLK_SEL         0x7c
++#define SE_SPI_CPHA             0x224
++#define SE_SPI_LOOPBACK         0x22c
++#define SE_SPI_CPOL             0x230
++#define SE_SPI_DEMUX_OUTPUT_INV 0x24c
++#define SE_SPI_DEMUX_SEL        0x250
++#define SE_GENI_DMA_MODE_EN     0x258
++#define SE_SPI_TRANS_CFG        0x25c
++#define SE_GENI_TX_PACKING_CFG0 0x260
++#define SE_GENI_TX_PACKING_CFG1 0x264
++#define SE_SPI_WORD_LEN         0x268
++#define SE_SPI_TX_TRANS_LEN     0x26c
++#define SE_SPI_RX_TRANS_LEN     0x270
++#define SE_SPI_PRE_POST_CMD_DLY 0x274
++#define SE_SPI_DELAY_COUNTERS   0x278
++#define SE_GENI_RX_PACKING_CFG0 0x284
++#define SE_GENI_RX_PACKING_CFG1 0x288
++#define SE_GENI_M_CMD0          0x600
++#define SE_GENI_M_IRQ_STATUS    0x610
++#define SE_GENI_M_IRQ_EN        0x614
++#define SE_GENI_M_IRQ_CLEAR     0x618
++#define SE_GENI_S_IRQ_CLEAR     0x648
++#define SE_GENI_TX_FIFOn        0x700
++#define SE_GENI_RX_FIFOn        0x780
++#define SE_GENI_TX_FIFO_STATUS  0x800
++#define SE_GENI_RX_FIFO_STATUS  0x804
++#define SE_GENI_RX_WATERMARK    0x810
++#define SE_GENI_RX_RFR_WM       0x814
++#define SE_GSI_EVENT_EN         0xe18
++#define SE_IRQ_EN               0xe1c
++#define SE_HW_PARAM_0           0xe24
++#define SE_HW_PARAM_1           0xe28
++#define SE_DMA_GENERAL_CFG      0xe30
++#define SPI_TX_ONLY             1
++#define SPI_TX_RX               7
++#define SCLK_DIV                4
++
++static vm_offset_t gcc, se;
++static uint32_t tx_depth, rx_depth;
++
++static int
++se_up(void)
++{
++	TMARK("gcc votes\n");
++	gcc = ml_io_map(GCC_PA, 0x80000);
++	uint32_t v = mrd(gcc, GCC_VOTE);
++	mwr(gcc, GCC_VOTE, v | (1u << 6) | (1u << 7) | (1u << 8) | (1u << 9) | (1u << 14));
++	/* SE4 clock source: XO (src 0), divider 1 (hid 1), no M/N */
++	mwr(gcc, GCC_S4_RCG + 4, 1);
++	mwr(gcc, GCC_S4_RCG, mrd(gcc, GCC_S4_RCG) | 1);
++	for (int i = 0; i < 1000 && (mrd(gcc, GCC_S4_RCG) & 1); i++) {
++		delay(1);
++	}
++	delay(10);
++	printf("MARBLE TOUCH: gcc vote %#x -> %#x, s4 rcg cmd %#x cfg %#x\n", v, mrd(gcc, GCC_VOTE),
++	    mrd(gcc, GCC_S4_RCG), mrd(gcc, GCC_S4_RCG + 4));
++
++	TMARK("se4 regs\n");
++	se = ml_io_map(SE4_PA, 0x4000);
++	uint32_t fw = mrd(se, GENI_FW_REVISION_RO), proto = (fw >> 8) & 0xff;
++	tx_depth = (mrd(se, SE_HW_PARAM_0) >> 16) & 0x3f;
++	rx_depth = (mrd(se, SE_HW_PARAM_1) >> 16) & 0x3f;
++	printf("MARBLE TOUCH: SE4 fw revision %#x (protocol %u%s), fifo tx %u rx %u words, if_disable %#x, "
++	    "geni status %#x, s4 cbcr %#x\n", fw, proto, proto == 1 ? " = SPI" : " - NOT SPI", tx_depth, rx_depth,
++	    mrd(se, 0x64), mrd(se, 0x40), mrd(gcc, 0x274dc));
++	if (proto != 1 || !tx_depth || !rx_depth) {
++		return -1;
++	}
++	/*
++	 * The boot chain left SE4 in GSI-DMA mode: GENI_IF_DISABLE_RO = 1, the
++	 * CPU cannot reach the FIFOs (touch-4: commands never complete). Linux
++	 * would clear SE_FIFO_IF_DISABLE (0x2008), but on marble that register is
++	 * not accessible from HLOS (touch-5: data abort). SPI then needs the QUP
++	 * GPI DMA engine (gpi_dma0 0x900000, apps SMMU stream 0x5b6): not yet.
++	 */
++	if (mrd(se, 0x64) & 1) {
++		printf("MARBLE TOUCH: SE4 FIFO interface disabled by firmware (GSI only): GPI DMA needed\n");
++		return -1;
++	}
++	/* geni_se_init / io_init / select_fifo_mode */
++	mwr(se, SE_GENI_M_IRQ_CLEAR, 0xffffffff);
++	mwr(se, SE_GENI_S_IRQ_CLEAR, 0xffffffff);
++	mwr(se, SE_GENI_CGC_CTRL, mrd(se, SE_GENI_CGC_CTRL) | 0x7f);
++	mwr(se, SE_DMA_GENERAL_CFG, mrd(se, SE_DMA_GENERAL_CFG) | 0xf);
++	mwr(se, GENI_OUTPUT_CTRL, 0x7f);
++	mwr(se, GENI_FORCE_DEFAULT_REG, 1);
++	mwr(se, SE_IRQ_EN, mrd(se, SE_IRQ_EN) | 0xf);
++	mwr(se, SE_GENI_DMA_MODE_EN, mrd(se, SE_GENI_DMA_MODE_EN) & ~1u);
++	mwr(se, SE_GSI_EVENT_EN, 0);
++	mwr(se, SE_GENI_RX_WATERMARK, rx_depth - 2);
++	mwr(se, SE_GENI_RX_RFR_WM, rx_depth - 1);
++	mwr(se, SE_GENI_M_IRQ_EN, mrd(se, SE_GENI_M_IRQ_EN) | 0x7f);
++	/* 8-bit words, 4 per FIFO word, LSB first (geni_se_config_packing) */
++	mwr(se, SE_GENI_TX_PACKING_CFG0, 0x4380e);
++	mwr(se, SE_GENI_TX_PACKING_CFG1, 0xc3e0e);
++	mwr(se, SE_GENI_RX_PACKING_CFG0, 0x4380e);
++	mwr(se, SE_GENI_RX_PACKING_CFG1, 0xc3e0e);
++	/* mode 0, CS0, 8 bits, XO / SCLK_DIV */
++	mwr(se, SE_SPI_LOOPBACK, 0);
++	mwr(se, SE_SPI_CPHA, 0);
++	mwr(se, SE_SPI_CPOL, 0);
++	mwr(se, SE_SPI_DEMUX_OUTPUT_INV, 0);
++	mwr(se, SE_SPI_DEMUX_SEL, 0);
++	mwr(se, SE_SPI_TRANS_CFG, 0);
++	mwr(se, SE_SPI_WORD_LEN, 8 - 4);
++	mwr(se, SE_SPI_PRE_POST_CMD_DLY, 0);
++	mwr(se, SE_SPI_DELAY_COUNTERS, 0);
++	mwr(se, SE_GENI_CLK_SEL, 0);
++	mwr(se, GENI_SER_M_CLK_CFG, SCLK_DIV << 4 | 1);
++	return 0;
++}
++
++/* One SPI command: len bytes out of tx, the same number into rx (if rx). */
++static int
++spi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
++{
++	mwr(se, SE_GENI_M_IRQ_CLEAR, 0xffffffff);
++	mwr(se, SE_SPI_TX_TRANS_LEN, len);
++	mwr(se, SE_SPI_RX_TRANS_LEN, rx ? len : 0);
++	mwr(se, SE_GENI_M_CMD0, (uint32_t)(rx ? SPI_TX_RX : SPI_TX_ONLY) << 27);
++	uint32_t ti = 0, ri = 0;
++	for (int spin = 0; spin < 200000; spin++) {
++		while (ti < len && (mrd(se, SE_GENI_TX_FIFO_STATUS) & 0x0fffffff) < tx_depth) {
++			uint32_t w = 0;
++			for (int k = 0; k < 4 && ti < len; k++, ti++) {
++				w |= (uint32_t)tx[ti] << (8 * k);
++			}
++			mwr(se, SE_GENI_TX_FIFOn, w);
++		}
++		if (rx) {
++			uint32_t wc = mrd(se, SE_GENI_RX_FIFO_STATUS) & 0x1ffffff;
++			while (wc-- && ri < len) {
++				uint32_t w = mrd(se, SE_GENI_RX_FIFOn);
++				for (int k = 0; k < 4 && ri < len; k++, ri++) {
++					rx[ri] = (uint8_t)(w >> (8 * k));
++				}
++			}
++		}
++		uint32_t st = mrd(se, SE_GENI_M_IRQ_STATUS);
++		if ((st & 1) && ti == len && (!rx || ri == len)) {
++			mwr(se, SE_GENI_M_IRQ_CLEAR, st);
++			return 0;
++		}
++		delay(1);
++	}
++	printf("MARBLE TOUCH: spi timeout len %u tx %u rx %u irq %#x\n", len, ti, ri, mrd(se, SE_GENI_M_IRQ_STATUS));
++	printf("MARBLE TOUCH: geni status %#x clk_ctrl %#x if_disable %#x m_clk_cfg %#x clk_sel %#x dma_mode %#x "
++	    "cmd_err %#x fw_err %#x tx_fifo %#x rx_fifo %#x ios %#x cgc %#x, gcc s4 cbcr %#x\n",
++	    mrd(se, 0x40), mrd(se, 0x60), mrd(se, 0x64), mrd(se, GENI_SER_M_CLK_CFG), mrd(se, SE_GENI_CLK_SEL),
++	    mrd(se, SE_GENI_DMA_MODE_EN), mrd(se, 0x624), mrd(se, 0x628), mrd(se, SE_GENI_TX_FIFO_STATUS),
++	    mrd(se, SE_GENI_RX_FIFO_STATUS), mrd(se, 0x908), mrd(se, SE_GENI_CGC_CTRL), mrd(gcc, 0x274dc));
++	return -1;
++}
++
++/* ---- 5. Goodix Berlin-D ---- */
++
++static uint8_t sbuf[1200], rbuf[1200];
++
++static int
++gd_read(uint32_t addr, uint8_t *out, uint32_t n)
++{
++	if (n + 8 > sizeof(sbuf)) {
++		return -1;
++	}
++	sbuf[0] = 0xf1;
++	sbuf[1] = (uint8_t)(addr >> 24); sbuf[2] = (uint8_t)(addr >> 16);
++	sbuf[3] = (uint8_t)(addr >> 8); sbuf[4] = (uint8_t)addr;
++	sbuf[5] = sbuf[6] = sbuf[7] = 0xff;
++	for (uint32_t i = 0; i < n; i++) {
++		sbuf[8 + i] = 0;
++	}
++	if (spi_xfer(sbuf, rbuf, n + 8)) {
++		return -1;
++	}
++	for (uint32_t i = 0; i < n; i++) {
++		out[i] = rbuf[8 + i];
++	}
++	return 0;
++}
++
++static int
++gd_write(uint32_t addr, const uint8_t *in, uint32_t n)
++{
++	if (n + 5 > sizeof(sbuf)) {
++		return -1;
++	}
++	sbuf[0] = 0xf0;
++	sbuf[1] = (uint8_t)(addr >> 24); sbuf[2] = (uint8_t)(addr >> 16);
++	sbuf[3] = (uint8_t)(addr >> 8); sbuf[4] = (uint8_t)addr;
++	for (uint32_t i = 0; i < n; i++) {
++		sbuf[5 + i] = in[i];
++	}
++	return spi_xfer(sbuf, NULL, n + 5);
++}
++
++static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
++static uint32_t le32(const uint8_t *p) { return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24; }
++
++static uint32_t touch_addr;
++
++static int
++goodix_up(void)
++{
++	uint8_t aa[8], back[8], info[1024];
++	for (int i = 0; i < 8; i++) {
++		aa[i] = 0xaa;
++	}
++	int ok = 0;
++	for (int r = 0; r < 3 && !ok; r++) {
++		if (gd_write(0x10000, aa, 8) || gd_read(0x10000, back, 8)) {
++			return -1;
++		}
++		ok = !memcmp(aa, back, 8);
++		printf("MARBLE TOUCH: confirm %d: %02x %02x %02x %02x %02x %02x %02x %02x%s\n", r, back[0], back[1],
++		    back[2], back[3], back[4], back[5], back[6], back[7], ok ? " ok" : "");
++		if (!ok) {
++			msleep_(5);
++		}
++	}
++	if (!ok) {
++		return -1;
++	}
++	msleep_(100);
++	uint8_t v[32];
++	if (!gd_read(0x10014, v, sizeof(v))) {
++		printf("MARBLE TOUCH: fw rom pid %.6s patch pid %.8s vid %02x%02x%02x%02x sensor %u\n",
++		    (const char *)v, (const char *)v + 10, v[18], v[19], v[20], v[21], v[23]);
++	}
++	if (gd_read(0x10070, info, 2)) {
++		return -1;
++	}
++	uint32_t len = le16(info);
++	if (len < 64 || len > sizeof(info) || gd_read(0x10070, info, len)) {
++		printf("MARBLE TOUCH: ic info length %u?\n", len);
++		return -1;
++	}
++	/* goodix_berlin_parse_ic_info: length, version (16), feature (10), 4 counts, 5 le16 lists, misc */
++	uint32_t o = 2 + 16 + 10 + 4;
++	for (int k = 0; k < 5 && o < len; k++) {
++		o += 1 + 2u * info[o];
++	}
++	if (o + 48 > len) {
++		printf("MARBLE TOUCH: ic info too short (%u/%u)\n", o, len);
++		return -1;
++	}
++	touch_addr = le32(info + o + 44);       /* misc.touch_data_addr */
++	printf("MARBLE TOUCH: ic info %u B, drv %u sen %u, touch data at %#x\n", len, info[28], info[29], touch_addr);
++	return touch_addr ? 0 : -1;
++}
++
++static void
++touch_thread(void *arg, wait_result_t res)
++{
++	(void)arg; (void)res;
++	for (int i = 0; i < 400 && !sweet_usb_log_ready(); i++) {
++		msleep_(50);
++	}
++	msleep_(1000);
++	TMARK("start (usb log %s)\n", sweet_usb_log_ready() ? "ready" : "not ready");
++	if (power_on()) {
++		printf("MARBLE TOUCH: power failed, stopping\n");
++		return;
++	}
++	TMARK("tlmm\n");
++	tlmm = ml_io_map(TLMM_PA, 0x20000);
++	printf("MARBLE TOUCH: gpio16..21 cfg before %#x %#x %#x %#x %#x %#x\n", mrd(tlmm, GPIO_CFG(16)),
++	    mrd(tlmm, GPIO_CFG(17)), mrd(tlmm, GPIO_CFG(18)), mrd(tlmm, GPIO_CFG(19)), mrd(tlmm, GPIO_CFG(20)),
++	    mrd(tlmm, GPIO_CFG(21)));
++	TMARK("gpio setup\n");
++	gpio_out(GP_RST, 0);
++	gpio_cfg(GP_RST, 0, 0, 2, 1);
++	gpio_cfg(GP_IRQ, 0, 3, 2, 0);
++	for (int n = GP_SPI0; n < GP_CS; n++) {
++		gpio_cfg(n, 1, 0, 6, 0);
++	}
++	gpio_cfg(GP_CS, 1, 3, 6, 0);
++	if (se_up()) {
++		printf("MARBLE TOUCH: SE4 not usable, stopping\n");
++		return;
++	}
++	msleep_(10);
++	gpio_out(GP_RST, 1);
++	msleep_(10);
++	printf("MARBLE TOUCH: reset released, irq gpio %d\n", gpio_in(GP_IRQ));
++	TMARK("goodix\n");
++	if (goodix_up()) {
++		printf("MARBLE TOUCH: Goodix not answering, stopping\n");
++		return;
++	}
++	printf("MARBLE TOUCH: polling\n");
++	int down[10] = { 0 }, lx[10] = { 0 }, ly[10] = { 0 };
++	unsigned errs = 0;
++	for (;;) {
++		msleep_(8);
++		if (gpio_in(GP_IRQ)) {
++			continue;               /* no event pending (active low) */
++		}
++		uint8_t ev[8 + 8 * 10 + 2];
++		if (gd_read(touch_addr, ev, 8 + 16 + 2)) {
++			if (errs++ % 100 == 0) {
++				printf("MARBLE TOUCH: event read failed\n");
++			}
++			continue;
++		}
++		uint8_t st = ev[0];
++		if (st & 0x80) {
++			uint32_t n = st & 0x0f;
++			if (n > 10) {
++				n = 10;
++			}
++			if (n > 2) {
++				(void)gd_read(touch_addr + 26, ev + 26, 8 * (n - 2));
++			}
++			int seen[10] = { 0 };
++			for (uint32_t i = 0; i < n; i++) {
++				const uint8_t *t = ev + 8 + 8 * i;
++				int id = t[0] >> 4, x = le16(t + 2), y = le16(t + 4);
++				if (id >= 10) {
++					continue;
++				}
++				seen[id] = 1;
++				down[id] = 1;
++				lx[id] = x;
++				ly[id] = y;
++				sweet_hid_touch(id, 1, x, y);
++			}
++			for (int id = 0; id < 10; id++) {
++				if (down[id] && !seen[id]) {
++					down[id] = 0;
++					sweet_hid_touch(id, 0, lx[id], ly[id]);
++				}
++			}
++		}
++		if (st & 0x40) {
++			printf("MARBLE TOUCH: request %#x\n", ev[2]);
++		}
++		uint8_t zero = 0;
++		(void)gd_write(touch_addr, &zero, 1);
++	}
++}
++
++void
++marble_touch_init(void)
++{
++	static int started;
++	int on = 1;
++	(void)PE_parse_boot_argn("sweettouch", &on, sizeof(on));
++	if (started || !on) {
++		printf("MARBLE TOUCH: %s\n", started ? "already started" : "disabled (sweettouch=0)");
++		return;
++	}
++	started = 1;
++	thread_t th;
++	if (kernel_thread_start(touch_thread, NULL, &th) == KERN_SUCCESS) {
++		thread_deallocate(th);
++	}
++}
++#endif
