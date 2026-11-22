@@ -27,7 +27,7 @@ CFLAGS := --target=aarch64-none-elf -march=armv8-a -O2 -std=gnu11 \
 	-fno-asynchronous-unwind-tables -fno-unwind-tables \
 	-Wall -Wextra -Werror $(BOARD_DEF)
 
-SRCS := start.S main.c console.c fdt.c smp.c gic.c loader.c ufs.c usb.c libc.c
+SRCS := start.S main.c console.c fdt.c smp.c gic.c loader.c ufs.c usb.c zap.c libc.c
 OBJS := $(patsubst %,$(OUT)/%.o,$(basename $(SRCS)))
 
 # M5a test kernel (tk.c): a stand-in for XNU, packed as a payload in the ramdisk.
@@ -51,7 +51,7 @@ CMDLINE   ?=
 OS_VER    ?= 15.0.0
 OS_PATCH  ?= 2035-06
 
-.PHONY: gptwrite gptrestore all clean qemu-run qemu-tk tk check FORCE
+.PHONY: zaptest gptwrite gptrestore all clean qemu-run qemu-tk tk check FORCE
 
 ifeq ($(BOARD),qemu)
 all: $(OUT)/Image
@@ -115,6 +115,17 @@ $(OUT)/gptrestore.bin: ../tools/gpt_marble.py FORCE | $(OUT)
 $(OUT)/marble-shim-gpt%-v4.img: $(OUT)/Image $(OUT)/gpt%.bin ../tools/mkbootimg_shim.py FORCE
 	$(PYTHON) -I ../tools/mkbootimg_shim.py --header-version 4 --kernel $(OUT)/Image \
 		--ramdisk $(OUT)/gpt$*.bin --cmdline "shim.usb=1 shim.gptwrite=$(GPT_MODE)" \
+		--os-version $(OS_VER) --os-patch-level $(OS_PATCH) -o $@
+
+# GPU zap shader through TrustZone (docs/gpu-plan.md G1). Firmware from the
+# phone's vendor (build-local/fw/gpu, not redistributable): out/marble/marble-shim-zaptest-v4.img
+ZAP_FW ?= ../build-local/fw/gpu/a730_zap
+zaptest: $(OUT)/marble-shim-zaptest-v4.img
+$(OUT)/zap.bin: ../tools/zapblob.py FORCE | $(OUT)
+	$(PYTHON) -I ../tools/zapblob.py $(ZAP_FW) $@
+$(OUT)/marble-shim-zaptest-v4.img: $(OUT)/Image $(OUT)/zap.bin ../tools/mkbootimg_shim.py FORCE
+	$(PYTHON) -I ../tools/mkbootimg_shim.py --header-version 4 --kernel $(OUT)/Image \
+		--ramdisk $(OUT)/zap.bin --cmdline "shim.usb=1 shim.zaptest=yes" \
 		--os-version $(OS_VER) --os-patch-level $(OS_PATCH) -o $@
 
 # Flat binary padded to image_size (= _end) so .bss and the stack are real zero bytes.

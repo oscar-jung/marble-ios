@@ -56,6 +56,9 @@ void ufs_dump(const char *name);
 void ufs_write_test(const char *name);	/* shim.writetest=NAME: rewrite one block, restore it */
 void ufs_gpt_write(uintptr_t rd_lo, uintptr_t rd_hi, int dry);	/* shim.gptwrite=yes|dry: guarded GPT replace */	/* stream a LUN-0 partition over USB (read only) */
 
+/* zap.c: shim.zaptest=yes, GPU zap shader through SCM PAS (docs/gpu-plan.md G1) */
+void zap_test(uintptr_t rd_lo, uintptr_t rd_hi);
+
 /* loader.c */
 struct fb;
 uintptr_t payload_find(uintptr_t lo, uintptr_t hi);

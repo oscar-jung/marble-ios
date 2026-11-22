@@ -33,6 +33,8 @@
  *                  every check and lists the writes without issuing them
  *   shim.dump=NAME with shim.usb=1: stream LUN-0 partition NAME to the host
  *                  (tools/usbdump.py), read only, then hold
+ *   shim.zaptest=yes with shim.usb=1 and a MARBLZAP blob as the initrd:
+ *                  hand the GPU zap shader to TrustZone (SCM PAS), report, hold
  * The older m0.* spellings are accepted too.
  */
 #include <stdint.h>
@@ -486,6 +488,17 @@ void shim_main(uintptr_t fdt, uint64_t el, uintptr_t image_base)
 	if (arg_word("shim.dump=", dump_name, sizeof(dump_name))) {
 		page_begin(6, "UFS DUMP", 3);
 		ufs_dump(dump_name);
+		finish(1);
+	}
+
+	if (arg_flag("shim.zaptest=yes")) {
+		uint64_t lo = 0, hi = 0;
+		page_begin(6, "GPU ZAP SHADER (SCM PAS)", 3);
+		if (fdt_prop_u64(fdt, "chosen", "linux,initrd-start", &lo) &&
+		    fdt_prop_u64(fdt, "chosen", "linux,initrd-end", &hi) && hi > lo)
+			zap_test((uintptr_t)lo, (uintptr_t)hi);
+		else
+			con_printf("ZAP: NO INITRD");
 		finish(1);
 	}
 

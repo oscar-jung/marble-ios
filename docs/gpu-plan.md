@@ -96,3 +96,19 @@ G0 ─┬─ G1 (커널 Adreno) ── G2 (user client + Mesa) ──┐
 | 번들 라이브러리 검증 | G3 불가 | AMFI 대체 패치에 LV 우회 추가 |
 | QuartzCore가 Metal 고급 기능 요구 (tile memory 등 Apple GPU 전용) | G5 범위 증가 | G3 측정으로 조기 파악, 필요 시 MTLDevice가 기능 미지원 보고 |
 | AIR 비트코드 포맷 (Apple LLVM 버전) | G4 | 호스트 Xcode의 metal 도구체인 버전과 맞춰 파싱 |
+
+## 6. 결과 기록
+
+### 2026-11-22 — G1-3 zap 셰이더 TrustZone 인증 ✅ (`build-local/logs/zap-3.log`)
+
+- 방법: shim(`shim.zaptest=yes`, MMU/캐시 꺼짐, XNU 전)에서 SCM PAS 호출. `tools/zapblob.py`가 `a730_zap.mdt`+`.b01`을 MARBLZAP blob으로 묶어 initrd로 전달 (`make -C shim zaptest`). header v4라 initrd 앞에 vendor_boot 램디스크가 붙음 → blob을 스캔해서 찾음 (바이트 단위 읽기)
+- zap ELF: 로드 세그먼트 1개 (p_paddr 0x1000, 0x8bc B, relocatable), 해시 세그먼트는 .mdt에 포함 → metadata = .mdt 전체 4,044 B
+- DT(ukee, vendor_boot의 `Ukee SoC` DTB, msm-id 0x24f): `gpu_microcode_region@8b91a000` 크기 0x2000, no-map, kgsl 노드 `zap-shader { memory-region }`
+- 호출과 결과 (SMC64 std, owner SIP, x0 = 0x420002cc):
+  - `SMCCC_VERSION` = 1.1
+  - `IS_CALL_AVAIL` PAS_INIT_IMAGE / MEM_SETUP / AUTH_AND_RESET = 모두 1
+  - `PAS_IS_SUPPORTED(13)` = **0** (그래도 진행. upstream/kgsl zap 경로는 이 질의를 안 씀)
+  - `PAS_INIT_IMAGE(13, meta@0xa812d000)` = 0 → `PAS_MEM_SETUP(13, 0x8b91a000, 0x1000)` = 0 → 세그먼트 복사 → `PAS_AUTH_AND_RESET(13)` = **0**
+- 의미: Gunyah 아래 EL1의 우리 코드에서 TZ가 Xiaomi 서명 zap을 받아들임 → GPU가 보안 모드를 벗어날 길이 열림. 실제 효과(CP_SET_SECURE_MODE 후 CP가 비보안 명령을 실행)는 G1-4에서 확인
+- 다음: G1-1/2 GPU 전원(GDSC cx/gx, gpucc 클럭, RPMh GFX/MX 투표) + GMU 펌웨어 부팅. XNU 안에서 할지, shim에서 먼저 할지 결정 필요 (shim이 빠른 실험에 유리)
+
