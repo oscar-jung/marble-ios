@@ -183,6 +183,13 @@ GPU_FW ?= ../build-local/fw/gpu
 xnu-gpu:
 	$(MAKE) xnu ADT_FLAGS="--ufs --gpu-fw $(GPU_FW)" \
 		XNU_CMDLINE="$(XNU_CMDLINE) ufsrw=1 rootrw=1 launchdsuffix=msh marblegpu=1 rd=ufsroot0 ufsroot=ios"
+.PHONY: xnu-ui
+# Apple launchd + iOS UI with CoreAnimation's software renderer (no Metal
+# probe). Needs build-local/ipsw/dt/d22ap.adt for /product (see
+# tools/mkadt_marble.py), else SpringBoard aborts on a UIKit asset.
+xnu-ui:
+	$(MAKE) xnu ADT_FLAGS="--ufs --gpu-fw $(GPU_FW)" \
+		XNU_CMDLINE="$(XNU_CMDLINE) ufsrw=1 rootrw=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 -noprogress rd=ufsroot0 ufsroot=ios"
 .PHONY: xnu-metal
 # G3: like xnu-gpu, plus the IOAcceleratorES service (marblemetal=1) and the
 # files under INSTALL_DIR written to the root at boot (Metal probe bundle,

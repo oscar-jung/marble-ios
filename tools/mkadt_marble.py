@@ -23,6 +23,13 @@ on the phone in M0-M5a), builds the tree, then adjusts it:
     "gmu" (gmu_gen70000.bin). The files come from the phone's vendor image
     and are not redistributable: only local boot images carry them
 
+  - /product: copied from the real D22AP device tree (ios-sweet mkadt.py's
+    d22ap_product), read from build-local/ipsw/dt/d22ap.adt (an Apple
+    artifact, extracted from the IPSW: DeviceTree.d22ap.im4p, never in git).
+    libMobileGestalt takes the artwork / graphics traits from it; without it
+    UIKit's asset lookups fail and SpringBoard aborts
+    (BoundingPathBitmap-1125x2436-375x812-3.00x). Missing file: a minimal
+    hand-written node with the iPhone X values instead
   - /marble-files only with --install DIR: every directory and file under
     DIR, installed at the same path on the root volume by the kernel right
     after the root mounts (xnu/marble-patches: bsd/dev/marble_files.c, needs
@@ -101,6 +108,12 @@ def install_node(top):
     return mkadt.node("marble-files", props), entries
 
 
+D22AP_LOCAL = os.path.join(HERE, "..", "build-local", "ipsw", "dt", "d22ap.adt")
+_d22ap_product = mkadt.d22ap_product
+mkadt.d22ap_product = lambda path=None: _d22ap_product(D22AP_LOCAL if os.path.exists(D22AP_LOCAL) else
+                                                      (path or mkadt.D22AP_ADT))
+
+
 def build(qemu=False, ufs=False, gpu_fw=None, install=None):
     mkadt.PHYS_BASE, mkadt.MEM_SIZE = (QEMU_PHYS_BASE, QEMU_MEM_SIZE) if qemu else (PHYS_BASE, MEM_SIZE)
     mkadt.GICD, mkadt.GICD_SIZE = GICD, GICD_SIZE
@@ -117,6 +130,20 @@ def build(qemu=False, ufs=False, gpu_fw=None, install=None):
         set_prop(gic, "redistributor-stride", u64(GICR_STRIDE))
     if not ufs:
         root.children = [c for c in root.children if c.name != "sweet-ufs"]
+    if not any(c.name == "product" for c in root.children):
+        # fallback when build-local/ipsw/dt/d22ap.adt is missing
+        root.children.append(mkadt.node("product", [
+            ("product-name", cstr("iPhone X")),
+            ("product-description", cstr("iPhone X")),
+            ("artwork-device-idiom", cstr("iphone")),
+            ("artwork-device-subtype", struct.pack("<I", 2436)),
+            ("artwork-scale-factor", struct.pack("<I", 3)),
+            ("artwork-display-gamut", cstr("P3")),
+            ("artwork-dynamic-displaymode", struct.pack("<I", 0)),
+            ("graphics-featureset-class", cstr("APPLE4")),
+            ("graphics-featureset-fallbacks", cstr("APPLE3:APPLE2:APPLE1:GLES2,0")),
+            ("home-button-type", struct.pack("<I", 2)),
+        ]))
     if gpu_fw:
         import zapblob
         zap, _ = zapblob.pack(os.path.join(gpu_fw, "a730_zap"))

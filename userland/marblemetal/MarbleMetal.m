@@ -596,6 +596,25 @@ new_buffer(void *bytes, unsigned long len, BOOL copy)
 	return new_buffer(bytes, len, NO);
 }
 
+/*
+ * GPU family: answer as the A11 (Apple4) the iOS userland expects. MPS
+ * (SpringBoard / Siri UI's MPSImageGaussianBlur) refuses a device it cannot
+ * classify ("Failed to get MPSDevice", sb-1).
+ */
+- (BOOL)supportsFamily:(long)family
+{
+	BOOL r = (family >= 1001 && family <= 1004) || family == 3001 || family == 3002;
+	lg("MarbleMetalDevice -supportsFamily:%ld -> %s", family, r ? "YES" : "NO");
+	return r;
+}
+
+- (BOOL)supportsFeatureSet:(unsigned long)fs
+{
+	BOOL r = fs < 16;       /* MTLFeatureSet_iOS_GPUFamily1..4 versions */
+	lg("MarbleMetalDevice -supportsFeatureSet:%lu -> %s", fs, r ? "YES" : "NO");
+	return r;
+}
+
 - (NSString *)name
 {
 	lg("MarbleMetalDevice -name");

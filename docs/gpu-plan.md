@@ -222,3 +222,13 @@ G0 ─┬─ G1 (커널 Adreno) ── G2 (user client + Mesa) ──┐
 - **SpringBoard**: backboardd가 막히지 않으니 더 진행했다가 UIKit에서 abort: `Failed to load bounding path bitmap data from the asset manager for asset name: BoundingPathBitmap-1125x2436-375x812-3.00x` (`_UIScreenComplexBoundingPathUtilities`), 직전에 `AGXAccelerator` 서비스를 찾음 (→ 없음). Metal과 별개의 SpringBoard 기동 과제 (에셋 카탈로그의 장치 특성 선택)
 - 정리: CA가 Metal 장치에 요구하는 것 = 기능/한계값 질의, 큐/커맨드 버퍼/완료 핸들러, 텍스처 (IOSurface 기반 포함) + `replaceRegion`, 버퍼 (CPU 접근), 이름 기반 파이프라인 21개 + 디스크립터 파이프라인, depth-stencil 상태, 렌더 인코더 (viewport/scissor/pipeline/…/draw), 블릿 (텍스처 복사, 밉맵)
 
+### 2026-11-22 — SpringBoard 기동 + draw 호출 측정 ✅ (`build-local/logs/sb-*.log`)
+
+- **원인**: ADT에 `/product` 노드가 없었음. libMobileGestalt가 `IODeviceTree:/product`에서 artwork/graphics 특성(`artwork-device-subtype`, `artwork-scale-factor`, `artwork-device-idiom`, `graphics-featureset-class`, `home-button-type`, `display-corner-radius` …)을 읽는데 없으니 UIKit 에셋 조회 실패 → `Failed to load bounding path bitmap … BoundingPathBitmap-1125x2436-375x812-3.00x` (`_UIScreenComplexBoundingPathUtilities`) → SpringBoard abort 루프
+  - Metal 프로브와 무관 (프로브 없이도, 예전 커널로도 같은 크래시: sb-base2, sb-old). 첫 launchd 부팅(launchd-1)에서 안 보였던 건 SpringBoard가 그 지점까지 안 갔기 때문으로 보임
+- **수정**: ios-sweet `mkadt.py`의 `d22ap_product()`(실제 D22AP 디바이스 트리의 `/product` 복사)를 쓰도록 `mkadt_marble.py`가 `build-local/ipsw/dt/d22ap.adt`를 넘김. 파일: IPSW의 `Firmware/all_flash/DeviceTree.d22ap.im4p` → `ipsw img4 im4p extract` (Apple 파일, git 밖). 없으면 손으로 쓴 최소 노드. 참고: 실제 값은 `artwork-device-idiom = phone` (내 추측 `iphone`은 틀렸음)
+- **소프트웨어 렌더링 부팅** (`make -C shim xnu-ui`, Metal 프로브 없음): **SpringBoard 크래시 0** (5분), SpringBoard가 IOSurface 레이어 6개 생성, backboardd 스왑 진행. PosterBoard(배경화면)만 1회 크래시
+- **Metal 프로브 부팅**: SpringBoard도 Metal 사용 (Siri UI: `SiriUICore.framework/SUICPipelineState.pipelinelib`, MPS 가우시안 블러). `MPSImageGaussianBlur initWithDevice:` → "Failed to get MPSDevice" → 프로브가 `supportsFamily:` Apple1–4/Common1–2, `supportsFeatureSet:` iOS 계열에 YES (A11처럼) → SpringBoard 크래시 0, MPS 계산 파이프라인 생성
+- **backboardd의 실제 draw 트래픽 (sb-2, 5분)**: `setVertexBuffer:offset:atIndex:` 613, `setRenderPipelineState:` 473, **`drawIndexedPrimitives:…` 445**, `setFragmentBuffer:` 409, `setVertexBufferOffset:` 395, `setFragmentTexture:` 327, `setScissorRect:` 295, `setFragmentSamplerState:` 274, `endEncoding` 230, `setViewport:` 212, `setFragmentBufferOffset:` 100, **`drawPrimitives:…` 76**; 블릿 `copyFromTexture` 16, `generateMipmaps` 3
+  - → G5에서 구현할 렌더 인코더 범위: 정점/조각 버퍼(+오프셋), 조각 텍스처/샘플러, 파이프라인, viewport/scissor, 인덱스/비인덱스 draw. 깊이/스텐실, 계산 인코더는 CA 기본 경로엔 거의 없음 (MPS/Siri 쪽은 계산 파이프라인 사용)
+
