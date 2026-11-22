@@ -104,7 +104,7 @@ G0 ─┬─ G1 (커널 Adreno) ── G2 (user client + Mesa) ──┐
 - 방법: shim(`shim.zaptest=yes`, MMU/캐시 꺼짐, XNU 전)에서 SCM PAS 호출. `tools/zapblob.py`가 `a730_zap.mdt`+`.b01`을 MARBLZAP blob으로 묶어 initrd로 전달 (`make -C shim zaptest`). header v4라 initrd 앞에 vendor_boot 램디스크가 붙음 → blob을 스캔해서 찾음 (바이트 단위 읽기)
 - zap ELF: 로드 세그먼트 1개 (p_paddr 0x1000, 0x8bc B, relocatable), 해시 세그먼트는 .mdt에 포함 → metadata = .mdt 전체 4,044 B
 - DT(ukee, vendor_boot의 `Ukee SoC` DTB, msm-id 0x24f): `gpu_microcode_region@8b91a000` 크기 0x2000, no-map, kgsl 노드 `zap-shader { memory-region }`
-- 호출과 결과 (SMC64 std, owner SIP, x0 = 0x420002cc):
+- 호출과 결과 (SMC64 std, owner SIP, x0 = 0x420002NN, NN = cmd):
   - `SMCCC_VERSION` = 1.1
   - `IS_CALL_AVAIL` PAS_INIT_IMAGE / MEM_SETUP / AUTH_AND_RESET = 모두 1
   - `PAS_IS_SUPPORTED(13)` = **0** (그래도 진행. upstream/kgsl zap 경로는 이 질의를 안 씀)

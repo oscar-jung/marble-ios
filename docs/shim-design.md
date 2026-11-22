@@ -630,4 +630,3 @@ ios-sweet 패치를 적용한 트리(`xnu-8796.141.3` + 0001–0081 + 1000)를 �
 - 막힌 곳: backboardd가 `IOAcceleratorES`(GPU)를 계속 찾음 → 0개 (수백 번 재시도). 렌더러가 없어 화면 합성 단계로 못 넘어감 → **다음 목표 = GPU(IOAcceleratorES) 경로**
 - 반복 크래시(무해, 나중에): fairplayd.H2, bluetoothd 재시작 루프 (각 55회 / 10분)
 - 참고: 재시작 루프 때문에 usblog `--quiet-secs`가 끝나지 않음 → 수동 중지. host python은 `build-local/venv/bin/python` 사용 (시스템 python에 pyusb 없음)
-- ✅ **폰 화면에 iOS 잠금 화면 표시 확인** (GPU 없이 CA 소프트웨어 렌더러 → SWEET FB). `docs/gpu-plan.md` G0 완료
