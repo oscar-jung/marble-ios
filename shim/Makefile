@@ -183,6 +183,14 @@ GPU_FW ?= ../build-local/fw/gpu
 xnu-gpu:
 	$(MAKE) xnu ADT_FLAGS="--ufs --gpu-fw $(GPU_FW)" \
 		XNU_CMDLINE="$(XNU_CMDLINE) ufsrw=1 rootrw=1 launchdsuffix=msh marblegpu=1 rd=ufsroot0 ufsroot=ios"
+.PHONY: xnu-gpudraw
+# G5-0: xnu-gpu plus one replayed draw (tools/gpureplay: a Mesa freedreno
+# capture packed by rd2adt.py into GPU_REPLAY); the kernel maps it, runs it
+# after CP bring-up and counts the render target's pixels.
+GPU_REPLAY ?= ../build-local/g4/tri.mrpl
+xnu-gpudraw:
+	$(MAKE) xnu ADT_FLAGS="--ufs --gpu-fw $(GPU_FW) --gpu-replay $(GPU_REPLAY)" \
+		XNU_CMDLINE="$(XNU_CMDLINE) ufsrw=1 rootrw=1 launchdsuffix=msh marblegpu=1 rd=ufsroot0 ufsroot=ios"
 .PHONY: xnu-ui
 # Apple launchd + iOS UI with CoreAnimation's software renderer (no Metal
 # probe). Needs build-local/ipsw/dt/d22ap.adt for /product (see

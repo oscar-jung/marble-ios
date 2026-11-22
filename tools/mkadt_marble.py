@@ -36,7 +36,7 @@ on the phone in M0-M5a), builds the tree, then adjusts it:
     rootrw=1). Properties: count, p<i> path, m<i> mode (S_IFDIR for
     directories), d<i> bytes. Parents come before children
 
-  mkadt_marble.py OUT.adt [--qemu] [--ufs] [--gpu-fw DIR] [--install DIR] [--dump]
+  mkadt_marble.py OUT.adt [--qemu] [--ufs] [--gpu-fw DIR] [--gpu-replay FILE] [--install DIR] [--dump]
 
 --qemu: QEMU virt instead of the phone (GIC 0x08000000/0x080a0000 with the
 GICv3 default stride, CNTFRQ 62.5 MHz, one CPU, RAM at 0x100000000), for a
@@ -114,7 +114,7 @@ mkadt.d22ap_product = lambda path=None: _d22ap_product(D22AP_LOCAL if os.path.ex
                                                       (path or mkadt.D22AP_ADT))
 
 
-def build(qemu=False, ufs=False, gpu_fw=None, install=None):
+def build(qemu=False, ufs=False, gpu_fw=None, install=None, gpu_replay=None):
     mkadt.PHYS_BASE, mkadt.MEM_SIZE = (QEMU_PHYS_BASE, QEMU_MEM_SIZE) if qemu else (PHYS_BASE, MEM_SIZE)
     mkadt.GICD, mkadt.GICD_SIZE = GICD, GICD_SIZE
     mkadt.GICR, mkadt.GICR_SIZE = GICR, GICR_SIZE
@@ -151,7 +151,8 @@ def build(qemu=False, ufs=False, gpu_fw=None, install=None):
             ("compatible", cstr("qcom,adreno-725")),
             ("zap", zap),
             ("sqe", open(os.path.join(gpu_fw, "a730_sqe.fw"), "rb").read()),
-            ("gmu", open(os.path.join(gpu_fw, "gmu_gen70000.bin"), "rb").read())]))
+            ("gmu", open(os.path.join(gpu_fw, "gmu_gen70000.bin"), "rb").read())]
+            + ([("replay", open(gpu_replay, "rb").read())] if gpu_replay else [])))
     if install:
         node, entries = install_node(install)
         root.children.append(node)
@@ -165,7 +166,9 @@ def main() -> None:
         sys.exit(__doc__)
     gpu_fw = sys.argv[sys.argv.index("--gpu-fw") + 1] if "--gpu-fw" in sys.argv else None
     install = sys.argv[sys.argv.index("--install") + 1] if "--install" in sys.argv else None
-    root = build(qemu="--qemu" in sys.argv, ufs="--ufs" in sys.argv, gpu_fw=gpu_fw, install=install)
+    gpu_replay = sys.argv[sys.argv.index("--gpu-replay") + 1] if "--gpu-replay" in sys.argv else None
+    root = build(qemu="--qemu" in sys.argv, ufs="--ufs" in sys.argv, gpu_fw=gpu_fw, install=install,
+                 gpu_replay=gpu_replay)
     blob = adt.serialize(root)
     open(sys.argv[1], "wb").write(blob)
     if "--dump" in sys.argv:

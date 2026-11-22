@@ -1,0 +1,38 @@
+diff --git a/src/freedreno/drm-shim/freedreno_noop.c b/src/freedreno/drm-shim/freedreno_noop.c
+index 4c21ab3..a87e7b4 100644
+--- a/src/freedreno/drm-shim/freedreno_noop.c
++++ b/src/freedreno/drm-shim/freedreno_noop.c
+@@ -122,10 +122,10 @@ msm_ioctl_get_param(int fd, unsigned long request, void *arg)
+       gp->value = 0;
+       return 0;
+    case MSM_PARAM_VA_START:
+-      gp->value = 0x100000000ULL;
++      gp->value = 0x80000000ULL;   /* marble replay: fit the 32-bit GPU VA we map */
+       return 0;
+    case MSM_PARAM_VA_SIZE:
+-      gp->value = (1ULL << 48) - 0x100000000ULL;
++      gp->value = 0x40000000ULL;
+       return 0;
+    case MSM_PARAM_RAYTRACING:
+       gp->value = 1;
+@@ -145,7 +145,7 @@ msm_ioctl_get_param(int fd, unsigned long request, void *arg)
+       gp->value = 0x6;
+       return 0;
+    case MSM_PARAM_HIGHEST_BANK_BIT:
+-      gp->value = 15;
++      gp->value = 16;   /* marble: kgsl gen7_4_0 highest bank bit */
+       return 0;
+    case MSM_PARAM_MACROTILE_MODE:
+       gp->value = 0;
+@@ -324,6 +324,11 @@ static const struct msm_device_info device_infos[] = {
+       .chip_id = 0x07030001,
+       .gmem_size = 2 * 1024 * 1024,
+    },
++   {
++      .gpu_id = 725,
++      .chip_id = 0x07030002,
++      .gmem_size = 2 * 1024 * 1024,
++   },
+    {
+       .gpu_id = 735,
+       .chip_id = 0x43030B00,

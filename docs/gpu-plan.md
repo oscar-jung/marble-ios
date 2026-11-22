@@ -267,3 +267,20 @@ G0 ─┬─ G1 (커널 Adreno) ── G2 (user client + Mesa) ──┐
   - GPU에서 실행해 본 적 없음 → 정확성은 G5(런타임)에서 검증
   - `sample_texture_*`의 bool·float 인자 의미는 CA 사용형(offset 0, lod 모드 0/1)만 처리하고, 나머지는 실패시킴
   - 출력은 32비트로 넓혀 씀 (mediump 출력은 나중에)
+
+### 2026-11-22 — G5-0: 첫 GPU draw (재생) ✅ (`build-local/logs/draw-1.log`)
+
+- **방법**: 3D 상태 레지스터 수백 개를 손으로 맞추는 대신, 검증된 명령 스트림을 그대로 재생
+  - Mesa freedreno(gallium)를 drm-shim(가짜 msm 커널) 위에서 `FD725`로 실행 → GLES2 프로그램 `tools/gpureplay/tri.c` (64x64 RGBA8: 빨강으로 지우고, 왼쪽 아래 절반에 초록 삼각형)
+  - `FD_RD_DUMP=full`로 submit 1개(clear + draw, top-level IB 292 dwords) 캡처 (`FD_MESA_DEBUG=sysmem,noubwc,nolrz`)
+  - drm-shim 패치(`tools/gpureplay/mesa-drm-shim.patch`): iova를 4 GiB 아래로 (우리 SMMU 컨텍스트가 32비트 VA), A725 항목(chip 0x07030002), highest bank bit 16 (kgsl gen7_4_0과 같게)
+  - `rd2adt.py`가 버퍼 중 0이 아닌 4 KiB 페이지(12개, 49 KB)와 cmdstream 주소만 묶음 → ADT `/arm-io/marble-gpu` `replay` (`mkadt_marble.py --gpu-replay`)
+- **커널** (`xnu/marble-patches/1020-marble-gpu-replay.patch`, `make -C shim xnu-gpudraw`):
+  - SMMU 컨텍스트를 켜기 전에 캡처 iova 구간 0xff3ec000–0xfffff000 (12 MiB)을 연속 메모리 하나에 선형 매핑 (L1[3] 아래 테이블 8개)
+  - CP bring-up과 zap이 끝난 뒤 링에서 `CP_INDIRECT_BUFFER` → `CP_WAIT_FOR_IDLE`
+  - CPU에서 렌더 타깃 픽셀을 셈
+- **결과 (첫 시도)**: 재생이 30 us 만에 끝남, SMMU 폴트 없음
+  - 렌더 타깃 0xff3f4000: **초록 2016, 빨강 2080**, 그 밖 0
+  - 2016 = 64x64에서 `x+y < 63`인 픽셀 수 → 삼각형이 정확히 그려짐
+  - → Adreno 725의 3D 파이프라인 (VFD, VS/FS 실행, 래스터, RB 쓰기, 2D 블릿 clear)이 우리 커널에서 동작
+- 다음: 이 재생 틀에 G4가 만든 CA 셰이더(`air2ir3` 출력)를 넣어 실행 → 그 뒤 G5 런타임(커맨드 스트림을 직접 생성)

@@ -1,0 +1,185 @@
+marble: replay a captured Mesa freedreno draw after CP bring-up (G5-0)
+
+Maps the buffers of /arm-io/marble-gpu "replay" (tools/gpureplay) at
+their capture iovas, runs the cmdstreams from the ring and counts the
+render target pixels.
+
+--- a/bsd/dev/marble_gpu.c	2026-11-22 15:30:31
++++ b/bsd/dev/marble_gpu.c	2026-11-22 15:30:31
+@@ -458,7 +458,84 @@
+ 	return 0;
+ }
+ 
++/*
++ * GPU replay (docs/gpu-plan.md G5-0): a command stream captured from Mesa
++ * freedreno on drm-shim (tools/gpureplay), carried in the ADT as
++ * /arm-io/marble-gpu "replay" ("MRPL", tools/gpureplay/rd2adt.py). Its
++ * buffers are mapped at their capture iovas (one contiguous block, linear),
++ * the top-level cmdstreams run from our ring after CP bring-up, and the
++ * render target is checked from the CPU.
++ */
++struct rp_hdr {
++	char magic[4];
++	uint32_t version;
++	uint64_t lo, hi, rt;
++	uint32_t rt_size, ncmd, npage;
++} __attribute__((packed));
++#define RP_TABLES		32u
++static const uint8_t *rp_blob;
++static uint32_t rp_len;
++static vm_offset_t rp_mem;
++static uint64_t rp_pa;
++
+ static int
++rp_map(void)
++{
++	const struct rp_hdr *h = (const void *)rp_blob;
++	if (!rp_blob || rp_len < sizeof(*h) || memcmp(h->magic, "MRPL", 4) || h->version != 1) {
++		return 0;
++	}
++	uint64_t size = h->hi - h->lo;
++	if ((h->lo >> 30) < 2 || h->hi > (1ULL << 32) || size > 0x2000000 ||
++	    sizeof(*h) + h->ncmd * 12ULL + h->npage * 4104ULL > rp_len) {
++		printf("MARBLE GPU: replay: bad blob (span %llx-%llx)\n", h->lo, h->hi);
++		return -1;
++	}
++	if (kmem_alloc_contig(kernel_map, &rp_mem, size + RP_TABLES * 0x1000, 0xfff, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("MARBLE GPU: replay: no memory\n");
++		return -1;
++	}
++	rp_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)rp_mem));
++	unsigned used = 0;
++	uint64_t *l1 = (uint64_t *)(gm + GM_L1);
++	for (uint64_t va = h->lo; va < h->hi; va += 0x1000) {
++		uint32_t i1 = (uint32_t)(va >> 30), i2 = (uint32_t)(va >> 21) & 0x1ff;
++		if (!(l1[i1] & 1)) {
++			if (used >= RP_TABLES) {
++				return -1;
++			}
++			l1[i1] = (rp_pa + size + 0x1000 * used++) | 3;
++		}
++		uint64_t *l2 = (uint64_t *)(rp_mem + ((l1[i1] & ~0xfffULL) - rp_pa));
++		if (!(l2[i2] & 1)) {
++			if (used >= RP_TABLES) {
++				printf("MARBLE GPU: replay: out of page tables\n");
++				return -1;
++			}
++			l2[i2] = (rp_pa + size + 0x1000 * used++) | 3;
++		}
++		uint64_t *l3 = (uint64_t *)(rp_mem + ((l2[i2] & ~0xfffULL) - rp_pa));
++		l3[(va >> 12) & 0x1ff] = (rp_pa + (va - h->lo)) | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) |
++		    (2ULL << 2) | 3;
++	}
++	const uint8_t *pg = rp_blob + sizeof(*h) + h->ncmd * 12;
++	for (uint32_t i = 0; i < h->npage; i++, pg += 4104) {
++		uint64_t iova;
++		memcpy(&iova, pg, 8);
++		if (iova < h->lo || iova + 0x1000 > h->hi) {
++			printf("MARBLE GPU: replay: page %llx outside the span\n", iova);
++			return -1;
++		}
++		memcpy((void *)(rp_mem + (iova - h->lo)), pg + 8, 0x1000);
++	}
++	CleanPoC_DcacheRegion(rp_mem, size + RP_TABLES * 0x1000);
++	printf("MARBLE GPU: replay: %u pages mapped at gpu va %llx-%llx (pa %llx, %u tables), %u cmdstreams\n",
++	    h->npage, h->lo, h->hi, rp_pa, used, h->ncmd);
++	return 0;
++}
++
++static int
+ smmu_gmu_context(void)
+ {
+ 	smmu = ml_io_map(SMMU_BASE, SMMU_SIZE);
+@@ -529,6 +606,9 @@
+ 		return -1;
+ 	}
+ 	printf("MARBLE GPU: gmu memory %llx (va %lx), %u level-3 tables\n", gm_pa, gm, gm_l3_used);
++	if (rp_map()) {
++		rp_blob = NULL;     /* bring-up goes on without the replay */
++	}
+ 
+ 	/*
+ 	 * Context banks: stage 1, AArch64, VMID n + 1, ASID 0, same page tables.
+@@ -1225,6 +1305,53 @@
+ 	printf("MARBLE GPU: %s: memory at gpu va %x = %08x (want %08x)%s\n", what, GPU_VA_SCRATCH + off, *s, val,
+ 	    *s == val ? " - GPU WROTE MEMORY" : "");
+ 	return r || *s != val ? -1 : 0;
++}
++
++#define CP_INDIRECT_BUFFER	0x3f
++#define CP_WAIT_FOR_IDLE	0x26
++
++static int
++rp_run(void)
++{
++	const struct rp_hdr *h = (const void *)rp_blob;
++	if (!rp_blob || !rp_mem) {
++		return 0;
++	}
++	volatile uint32_t *rt = (volatile uint32_t *)(rp_mem + (h->rt - h->lo));
++	const uint8_t *c = rp_blob + sizeof(*h);
++	for (uint32_t i = 0; i < h->ncmd; i++, c += 12) {
++		uint64_t iova;
++		uint32_t dw;
++		memcpy(&iova, c, 8);
++		memcpy(&dw, c + 8, 4);
++		printf("MARBLE GPU: replay: cmdstream %u at %llx, %u dwords\n", i, iova, dw);
++		ring_pkt7(CP_INDIRECT_BUFFER, 3);
++		ring_out((uint32_t)iova);
++		ring_out((uint32_t)(iova >> 32));
++		ring_out(dw);
++	}
++	ring_pkt7(CP_WAIT_FOR_IDLE, 0);
++	int r = ring_flush_wait("replay");
++	FlushPoC_DcacheRegion((vm_offset_t)rt, h->rt_size);
++	uint32_t red = 0, green = 0, zero = 0, other = 0, first_other = 0;
++	for (uint32_t i = 0; i < h->rt_size / 4; i++) {
++		uint32_t v = rt[i];
++		if (v == 0xff0000ffu) {
++			red++;
++		} else if (v == 0xff00ff00u) {
++			green++;
++		} else if (v == 0) {
++			zero++;
++		} else if (!other++) {
++			first_other = v;
++		}
++	}
++	printf("MARBLE GPU: replay: render target %llx: %u green, %u red, %u zero, %u other (first %08x); "
++	    "words %08x %08x %08x %08x\n", h->rt, green, red, zero, other, first_other, rt[0], rt[1], rt[2], rt[3]);
++	if (!r && green && red && !zero && !other) {
++		printf("MARBLE GPU: replay: GPU DREW THE TRIANGLE\n");
++	}
++	return r;
+ }
+ 
+ /* kgsl gen7_0_0_hwcg_regs (= Linux a730_hwcg), used by gen7_4_0 (A725): {dword offset, value} */
+@@ -1472,6 +1599,15 @@
+ 	delay(500 * 1000);
+ 	printf("MARBLE GPU: usb log %s\n", sweet_usb_log_ready() ? "ready" : "NOT configured (output may be lost on a hang)");
+ 	printf("MARBLE GPU: firmware zap %u B, gmu %u B, sqe %u B\n", zap_len, gmu_len, sqe_len);
++	{
++		void const *rp = NULL;
++		unsigned int rpl = 0;
++		if (SecureDTGetProperty(e, "replay", &rp, &rpl) == kSuccess) {
++			rp_blob = rp;
++			rp_len = rpl;
++			printf("MARBLE GPU: replay blob %u B\n", rpl);
++		}
++	}
+ 
+ 	/* zap: loaded in cp_bringup after ME_INIT with the GPU powered, as kgsl gen7_rb_start / Linux hw_init */
+ 	zap_blob = zap;
+@@ -1507,6 +1643,11 @@
+ 	smmu_fault_report("after step 3");
+ 	int c = g ? -1 : cp_bringup(sqe, sqe_len);
+ 	printf("MARBLE GPU: step 4 (CP + zap) %s\n", g ? "skipped" : c ? "FAILED" : "done");
++	if (!c && rp_blob) {
++		int d = rp_run();
++		printf("MARBLE GPU: step 5 (replayed draw) %s\n", d ? "FAILED" : "done");
++		smmu_fault_report("after replay");
++	}
+ 	if (on < 2) {
+ 		/* marblegpu=1: put the CM3 back in reset (nothing serves it yet); =2 leaves it running */
+ 		gmu_wr(GMU_CM3_SYSRESET, 1);
