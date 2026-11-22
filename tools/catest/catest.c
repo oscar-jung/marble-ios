@@ -5,7 +5,14 @@
  * FD_RD_DUMP=full to capture the a7xx command stream, which
  * tools/gpureplay replays on marble.
  *
- *   catest TEST VERT.bc FRAG.bc
+ *   catest TEST VERT.bc FRAG.bc       (Linux host, drm-shim)
+ *   CATEST_SAVE=DIR catest ...         also writes DIR/{vs,fs}.nir
+ *                                      (nir_serialize, before IO lowering)
+ *
+ * Built with -DCATEST_IOS (tools/mesa-ios, G5 R2) the same draw runs on the
+ * phone: catest_run(test, vs.nir, fs.nir) deserializes the host's NIR (no
+ * LLVM on the device), opens freedreno over tools/mesa-ios/marbledrm.c and
+ * logs the render target's pixel counts.
  *
  * Tests (64x64 RGBA8 target, cleared to red first):
  *   blit   path_blit_vert_lph + attachment_clear_frag_lph: a quad from
@@ -23,7 +30,17 @@
 #include <string.h>
 #include <unistd.h>
 
+#ifdef CATEST_IOS
+#include "nir.h"
+#include "nir_serialize.h"
+#include "util/blob.h"
+#include <xf86drm.h>
+#define MAX_VARYINGS 32
+#else
 #include "air2nir.h"
+#include "nir_serialize.h"
+#include "util/blob.h"
+#endif
 #include "compiler/glsl_types.h"
 #include "frontend/drm_driver.h"
 #include "freedreno_drm_public.h"
@@ -40,12 +57,78 @@
 #define W 64
 #define H 64
 
+#ifdef CATEST_IOS
+extern void marbledrm_log(const char *fmt, ...);
+#define say marbledrm_log
+#define fail(msg)                       \
+   do {                                 \
+      say("catest: %s\n", (msg));       \
+      return 1;                         \
+   } while (0)
+#else
+#define say printf
+#define fail(msg)                         \
+   do {                                   \
+      fprintf(stderr, "catest: %s\n", (msg)); \
+      exit(1);                            \
+   } while (0)
+#endif
+
+/* like st/mesa: driver_location = declaration order (air2nir.c has the same) */
 static void
-fail(const char *msg)
+assign_io(nir_shader *s)
 {
-   fprintf(stderr, "catest: %s\n", msg);
-   exit(1);
+   NIR_PASS(_, s, nir_remove_dead_variables, nir_var_shader_in | nir_var_shader_out, NULL);
+   s->num_inputs = s->num_outputs = 0;
+   nir_foreach_shader_in_variable(var, s)
+      var->data.driver_location = s->num_inputs++;
+   nir_foreach_shader_out_variable(var, s)
+      var->data.driver_location = s->num_outputs++;
 }
+
+#ifdef CATEST_IOS
+static nir_shader *
+load_nir(const char *path, const nir_shader_compiler_options *opts)
+{
+   FILE *f = fopen(path, "rb");
+   if (!f)
+      return NULL;
+   fseek(f, 0, SEEK_END);
+   long n = ftell(f);
+   fseek(f, 0, SEEK_SET);
+   void *buf = malloc(n);
+   if (fread(buf, 1, n, f) != (size_t)n) {
+      fclose(f);
+      return NULL;
+   }
+   fclose(f);
+   struct blob_reader r;
+   blob_reader_init(&r, buf, n);
+   nir_shader *s = nir_deserialize(NULL, opts, &r);
+   free(buf);
+   return s;
+}
+#else
+static void
+save_nir(nir_shader *s, const char *name)
+{
+   const char *dir = getenv("CATEST_SAVE");
+   if (!dir)
+      return;
+   struct blob b;
+   blob_init(&b);
+   nir_serialize(&b, s, false);
+   char p[1024];
+   snprintf(p, sizeof(p), "%s/%s", dir, name);
+   FILE *f = fopen(p, "wb");
+   if (f) {
+      fwrite(b.data, 1, b.size, f);
+      fclose(f);
+      printf("catest: wrote %s (%zu bytes)\n", p, b.size);
+   }
+   blob_finish(&b);
+}
+#endif
 
 /*
  * Constant buffers as user buffers: freedreno uploads them into its stream
@@ -68,22 +151,27 @@ bind_ubo(struct pipe_context *pipe, mesa_shader_stage st, unsigned metal_index, 
 static void *
 shader(struct pipe_context *pipe, nir_shader *s)
 {
-   air_assign_io_locations(s);
+   assign_io(s);
    pipe->screen->finalize_nir(pipe->screen, s, true);
    struct pipe_shader_state st = { .type = PIPE_SHADER_IR_NIR, .ir.nir = s };
    return s->info.stage == MESA_SHADER_VERTEX ? pipe->create_vs_state(pipe, &st) : pipe->create_fs_state(pipe, &st);
 }
 
+int catest_run(const char *test, const char *vs_path, const char *fs_path);
+
 int
-main(int argc, char **argv)
+catest_run(const char *test, const char *vs_path, const char *fs_path)
 {
-   if (argc != 4)
-      fail("usage: catest blit|tds4 VERT.bc FRAG.bc");
-   const char *test = argv[1];
    glsl_type_singleton_init_or_ref();     /* before the screen: it builds NIR too */
+#ifdef CATEST_IOS
+   int fd = drmOpenWithType("msm", NULL, DRM_NODE_RENDER);
+   if (fd < 0)
+      fail("no GPU service (marblegpu=2 marblemetal=1)");
+#else
    int fd = open("/dev/dri/renderD128", O_RDWR);
    if (fd < 0)
       fail("no render node (run under drm-shim)");
+#endif
    static const driOptionDescription fd_driconf[] = {
 #include "driinfo_gallium.h"
 #include "driinfo_freedreno.h"
@@ -96,15 +184,24 @@ main(int argc, char **argv)
    if (!screen)
       fail("no freedreno screen");
    struct pipe_context *pipe = screen->context_create(screen, NULL, 0);
-   printf("catest: %s on %s\n", test, screen->get_name(screen));
+   say("catest: %s on %s\n", test, screen->get_name(screen));
 
+#ifdef CATEST_IOS
+   nir_shader *vs = load_nir(vs_path, screen->nir_options[MESA_SHADER_VERTEX]);
+   nir_shader *fs = load_nir(fs_path, screen->nir_options[MESA_SHADER_FRAGMENT]);
+   if (!vs || !fs)
+      fail("cannot load the NIR blobs");
+#else
    static struct varying vary[MAX_VARYINGS];
    unsigned nvary = 0;
    static struct binding_info vb, fb_info;
-   nir_shader *vs = air_translate(argv[2], MESA_SHADER_VERTEX,
+   nir_shader *vs = air_translate(vs_path, MESA_SHADER_VERTEX,
                                   screen->nir_options[MESA_SHADER_VERTEX], vary, &nvary, &vb);
-   nir_shader *fs = air_translate(argv[3], MESA_SHADER_FRAGMENT,
+   nir_shader *fs = air_translate(fs_path, MESA_SHADER_FRAGMENT,
                                   screen->nir_options[MESA_SHADER_FRAGMENT], vary, &nvary, &fb_info);
+   save_nir(vs, "vs.nir");
+   save_nir(fs, "fs.nir");
+#endif
    void *vsh = shader(pipe, vs), *fsh = shader(pipe, fs);
 
    /* render target */
@@ -218,6 +315,41 @@ main(int argc, char **argv)
    struct pipe_fence_handle *fence = NULL;
    pipe->flush(pipe, &fence, 0);
    screen->fence_finish(screen, NULL, fence, OS_TIMEOUT_INFINITE);
-   printf("catest: done, render target %p, ubos vs %#x fs %#x\n", (void *)rt, vb.ubos, fb_info.ubos);
+
+   /* read the render target back */
+   struct pipe_box box = { .width = W, .height = H, .depth = 1 };
+   struct pipe_transfer *xfer = NULL;
+   const uint32_t *px = pipe->texture_map(pipe, rt, 0, PIPE_MAP_READ, &box, &xfer);
+   unsigned n_red = 0, n_green = 0, n_zero = 0, n_other = 0;
+   if (px) {
+      for (unsigned y = 0; y < H; y++) {
+         const uint32_t *row = (const uint32_t *)((const uint8_t *)px + y * xfer->stride);
+         for (unsigned x = 0; x < W; x++) {
+            uint32_t v = row[x];
+            if (v == 0xff0000ff)
+               n_red++;
+            else if (v == 0xff00ff00)
+               n_green++;
+            else if (v == 0)
+               n_zero++;
+            else
+               n_other++;
+         }
+      }
+      say("catest: %s done: %u green, %u red, %u zero, %u other; first %08x\n", test, n_green, n_red, n_zero, n_other, px[0]);
+      pipe->texture_unmap(pipe, xfer);
+   } else {
+      say("catest: %s done, render target not mappable\n", test);
+   }
    return 0;
 }
+
+#ifndef CATEST_IOS
+int
+main(int argc, char **argv)
+{
+   if (argc != 4)
+      fail("usage: catest blit|green|tds4 VERT.bc FRAG.bc");
+   return catest_run(argv[1], argv[2], argv[3]);
+}
+#endif

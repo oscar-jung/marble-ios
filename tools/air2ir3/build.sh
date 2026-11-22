@@ -8,7 +8,7 @@
 set -e
 M=/w/build-local/mesa
 ln -sfn /w/tools/air2ir3 $M/src/freedreno/air2ir3
-grep -q "subdir('air2ir3')" $M/src/freedreno/meson.build || echo "subdir('air2ir3')" >> $M/src/freedreno/meson.build
+grep -q "subdir('air2ir3')" $M/src/freedreno/meson.build || printf "if host_machine.system() == 'linux'\n  subdir('air2ir3')\nendif\n" >> $M/src/freedreno/meson.build
 export PATH=/opt/v/bin:$PATH
 if [ ! -d /root/mb ]; then
   meson setup /root/mb $M -Dgallium-drivers= -Dvulkan-drivers= -Dplatforms= \

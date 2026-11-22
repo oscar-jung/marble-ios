@@ -327,3 +327,28 @@ G5-1로 AIR→NIR→ir3 결과가 GPU에서 맞게 도는 것을 확인했으니
 - 결과: **backboardd·SpringBoard 각각 Tds4 draw 제출 → 펜스 완료, 렌더 타깃 초록 4096**
 - 잡은 문제: `clientMemoryForType`의 write-combine 요청이 적용되지 않아 사용자 매핑이 캐시 가능 → GPU가 IB를 못 읽고 멈춤. 제출/대기 때 커널 별칭으로 BO를 clean+invalidate (데이터 캐시가 물리 태그라 됨). 나중에 매핑 캐시 속성을 제대로 맞출 것
 - 남은 것: BO 해제 없음(최대 256개), 자체 시험이 번들을 로드하는 모든 프로세스에서 돎 → R2에서 정리
+
+### 2026-11-22 — G5 R2: 기기 안에서 Mesa freedreno로 그리기 ✅ (`build-local/logs/gpumesa-5.log`)
+
+- **iOS 교차 빌드** (`tools/mesa-ios/setup.sh`, Mesa 패치 `tools/mesa-ios/mesa-ios.patch`):
+  - meson 교차 파일(Xcode iphoneos clang, arm64, iOS 16)
+  - bison/flex는 컨테이너 것을 쓰는 래퍼 (`tools/mesa-ios/bin`, macOS bison 2.3은 너무 오래됨)
+  - libdrm은 헤더만
+  - Mesa 수정 3곳:
+    - Darwin도 `with_gfx_compute` (아니면 libnir가 빈 스텁)
+    - freedreno `drm` 하위 디렉터리를 Darwin에서도 빌드
+    - `fd_bo_map_os_mmap` → `marbledrm_mmap`
+- **`marbledrm.c`**: Mesa msm 백엔드가 부르는 libdrm·msm uAPI를 `'marb'` 사용자 클라이언트 위에 구현
+  - msm 1.4로 보고 (softpin, submit queue, GMEM base; syncobj/fence fd 없음)
+  - 구현한 명령: GEM_NEW / INFO(IOVA, offset) / SUBMIT(IB 목록) / WAIT_FENCE / CPU_PREP / GET_PARAM(chip 0x07030002, hbb 16 …)
+  - 스레드 잠금 있음
+  - renderonly 스텁
+- **기기 안 시험**: catest를 `-DCATEST_IOS`로 MarbleMetal 번들에 링크 (번들 6.9 MB)
+  - CA Tds4 NIR은 호스트에서 `air2nir` 후 `nir_serialize`한 것 (`CATEST_SAVE`)
+  - 기기에서 deserialize → ir3 컴파일 → gallium draw → `texture_map`으로 회수
+- **결과**: backboardd와 SpringBoard에서 각각 **`catest: tds4 done: 4096 green`**, 크래시 없음
+- 잡은 문제:
+  - 고친 `freedreno_bo.c`가 다시 빌드되지 않아 `/dev/null`을 mmap → NULL → `fd_pipe_new2` SEGV. atos로 찾고 강제 재빌드로 해결
+  - gallium이 여러 스레드에서 GEM_NEW → 핸들 중복 → GPU 멈춤 → marbledrm에 mutex
+  - 커널이 wait 중에 잠금을 쥐고 있어 다른 스레드의 submit이 막힘 → wait는 잠금 밖에서 (패치 1026)
+- 다음: **R3** — 프로브 대신 MarbleMetal이 실제 MTLDevice를 gallium 위에 구현

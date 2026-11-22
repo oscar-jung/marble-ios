@@ -1,0 +1,358 @@
+/*
+ * marbledrm: the part of libdrm and of the msm DRM uAPI that Mesa's freedreno
+ * (src/freedreno/drm/msm, gallium freedreno) uses, implemented on iOS over
+ * the marble kernel GPU service (MarbleAccelerator user client 'marb',
+ * docs/gpu-plan.md G5 R1/R2).
+ *
+ * The "device" is reported as msm 1.4: softpin submits (BO list + cmd
+ * buffers addressed by BO index/offset), submit queues, GMEM base; no
+ * syncobjs or fence fds. The kernel picks GPU addresses (GET_IOVA). BOs are
+ * never freed yet (the service has no free).
+ *
+ * Mesa maps BOs with mmap(dev fd, offset): tools/mesa-ios/mesa-ios.patch makes
+ * fd_bo_map_os_mmap call marbledrm_mmap() on Darwin instead.
+ */
+#include <IOKit/IOKitLib.h>
+#include <errno.h>
+#include <fcntl.h>
+#include <mach/mach.h>
+#include <stdarg.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <pthread.h>
+#include <unistd.h>
+
+#include <xf86drm.h>
+#include "drm-uapi/msm_drm.h"
+
+#define MARBLE_CHIP_ID 0x07030002ULL
+#define MAX_BOS 1024
+
+static io_connect_t conn;
+/* gallium calls in from several threads (submit queue, transfers) */
+static pthread_mutex_t lock = PTHREAD_MUTEX_INITIALIZER;
+static int fake_fd = -1;
+static uint32_t last_fence;
+static struct {
+   uint64_t size, va;
+   uint32_t khandle;   /* kernel BO handle (map type) */
+   void *map;
+} bo[MAX_BOS];
+static unsigned nbo = 1; /* GEM handle 0 is invalid */
+
+void marbledrm_log(const char *fmt, ...);
+void *marbledrm_mmap(int fd, uint64_t offset, size_t size);
+
+void
+marbledrm_log(const char *fmt, ...)
+{
+   char buf[256];
+   va_list ap;
+   va_start(ap, fmt);
+   vsnprintf(buf, sizeof(buf), fmt, ap);
+   va_end(ap);
+   fputs(buf, stderr);
+   if (conn)
+      IOConnectCallStructMethod(conn, 4, buf, strlen(buf), NULL, NULL);
+}
+
+static int
+marb_open(void)
+{
+   if (conn)
+      return 0;
+   io_service_t svc = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("MarbleAccelerator"));
+   if (!svc || IOServiceOpen(svc, mach_task_self(), 0x6d617262 /* 'marb' */, &conn) != KERN_SUCCESS) {
+      conn = 0;
+      return -ENODEV;
+   }
+   uint64_t out[2];
+   uint32_t n = 2;
+   if (IOConnectCallScalarMethod(conn, 0, NULL, 0, out, &n) != KERN_SUCCESS || !out[0])
+      return -ENODEV;
+   return 0;
+}
+
+/* ---- libdrm entry points ---- */
+
+int
+drmOpenWithType(const char *name, const char *busid, int type)
+{
+   (void)busid;
+   (void)type;
+   if (strcmp(name, "msm") || marb_open())
+      return -1;
+   if (fake_fd < 0)
+      fake_fd = open("/dev/null", O_RDWR); /* a real descriptor Mesa can dup/close */
+   return fake_fd;
+}
+
+drmVersionPtr
+drmGetVersion(int fd)
+{
+   (void)fd;
+   drmVersionPtr v = calloc(1, sizeof(*v));
+   v->version_major = 1;
+   v->version_minor = 4;
+   v->name = strdup("msm");
+   v->name_len = 3;
+   v->date = strdup("0");
+   v->desc = strdup("marble");
+   return v;
+}
+
+void
+drmFreeVersion(drmVersionPtr v)
+{
+   if (!v)
+      return;
+   free(v->name);
+   free(v->date);
+   free(v->desc);
+   free(v);
+}
+
+int
+drmGetCap(int fd, uint64_t cap, uint64_t *value)
+{
+   (void)fd;
+   (void)cap;
+   *value = 0; /* no syncobj, no prime */
+   return 0;
+}
+
+static int
+get_param(struct drm_msm_param *p)
+{
+   switch (p->param) {
+   case MSM_PARAM_GPU_ID: p->value = 0; return 0; /* a7xx: identified by CHIP_ID */
+   case MSM_PARAM_CHIP_ID: p->value = MARBLE_CHIP_ID; return 0;
+   case MSM_PARAM_GMEM_SIZE: p->value = 2 * 1024 * 1024; return 0;
+   case MSM_PARAM_GMEM_BASE: p->value = 0x100000; return 0;
+   case MSM_PARAM_MAX_FREQ: p->value = 900000000; return 0;
+   case MSM_PARAM_TIMESTAMP: p->value = 0; return 0;
+   case MSM_PARAM_PRIORITIES: p->value = 1; return 0;
+   case MSM_PARAM_FAULTS: case MSM_PARAM_SUSPENDS: p->value = 0; return 0;
+   case MSM_PARAM_HIGHEST_BANK_BIT: p->value = 16; return 0; /* kgsl gen7_4_0 */
+   case MSM_PARAM_UCHE_TRAP_BASE: p->value = 0x1fffffffff000ULL; return 0;
+   case MSM_PARAM_UBWC_SWIZZLE: p->value = 0x6; return 0;
+   case MSM_PARAM_MACROTILE_MODE: p->value = 0; return 0;
+   default: return -EINVAL;
+   }
+}
+
+static int
+gem_new(struct drm_msm_gem_new *r)
+{
+   if (nbo >= MAX_BOS)
+      return -ENOMEM;
+   uint64_t in[2] = { r->size, 0 }, out[2];
+   uint32_t n = 2;
+   kern_return_t kr = IOConnectCallScalarMethod(conn, 1, in, 2, out, &n);
+   if (kr != KERN_SUCCESS) {
+      marbledrm_log("marbledrm: GEM_NEW %llu bytes failed (%#x)\n", (unsigned long long)r->size, kr);
+      return -ENOMEM;
+   }
+   bo[nbo].size = r->size;
+   bo[nbo].khandle = (uint32_t)out[0];
+   bo[nbo].va = out[1];
+   if (nbo <= 8)
+      marbledrm_log("marbledrm: GEM_NEW %u: %llu bytes at gpu va %#llx (kernel bo %u)\n", nbo,
+                    (unsigned long long)r->size, (unsigned long long)out[1], (unsigned)out[0]);
+   r->handle = nbo++;
+   return 0;
+}
+
+static int
+gem_info(struct drm_msm_gem_info *r)
+{
+   if (!r->handle || r->handle >= nbo)
+      return -EINVAL;
+   switch (r->info) {
+   case MSM_INFO_GET_OFFSET: r->value = (uint64_t)r->handle << 12; return 0;
+   case MSM_INFO_GET_IOVA: r->value = bo[r->handle].va; return 0;
+   case MSM_INFO_SET_NAME: return 0;
+   default: return -EINVAL;
+   }
+}
+
+static int
+gem_submit(struct drm_msm_gem_submit *r)
+{
+   const struct drm_msm_gem_submit_cmd *cmds = (const void *)(uintptr_t)r->cmds;
+   const struct drm_msm_gem_submit_bo *bos = (const void *)(uintptr_t)r->bos;
+   uint8_t ibs[64 * 16];
+   unsigned n = 0;
+   for (unsigned i = 0; i < r->nr_cmds && n < 64; i++) {
+      if (cmds[i].type != MSM_SUBMIT_CMD_BUF)
+         continue;
+      uint32_t h = bos[cmds[i].submit_idx].handle;
+      if (!h || h >= nbo)
+         return -EINVAL;
+      uint64_t va = bo[h].va + cmds[i].submit_offset;
+      uint32_t dw = cmds[i].size / 4;
+      memset(ibs + 16 * n, 0, 16);
+      memcpy(ibs + 16 * n, &va, 8);
+      memcpy(ibs + 16 * n + 8, &dw, 4);
+      n++;
+   }
+   if (!n)
+      return -EINVAL;
+   uint64_t seq;
+   uint32_t no = 1;
+   if (IOConnectCallMethod(conn, 2, NULL, 0, ibs, 16 * n, &seq, &no, NULL, NULL) != KERN_SUCCESS)
+      return -EIO;
+   r->fence = last_fence = (uint32_t)seq;
+   r->fence_fd = -1;
+   return 0;
+}
+
+static int
+wait_fence(uint32_t fence, unsigned timeout_ms)
+{
+   uint64_t in[2] = { fence, timeout_ms }, out = 1;
+   uint32_t n = 1;
+   if (IOConnectCallScalarMethod(conn, 3, in, 2, &out, &n) != KERN_SUCCESS)
+      return -EIO;
+   return out ? -ETIMEDOUT : 0;
+}
+
+static int command_locked(unsigned long idx, void *data);
+
+int
+drmCommandWriteRead(int fd, unsigned long idx, void *data, unsigned long size)
+{
+   (void)fd;
+   (void)size;
+   pthread_mutex_lock(&lock);
+   int r = command_locked(idx, data);
+   pthread_mutex_unlock(&lock);
+   if (r) {
+      errno = -r;
+      return r;
+   }
+   return 0;
+}
+
+static int
+command_locked(unsigned long idx, void *data)
+{
+   int r;
+   switch (idx) {
+   case DRM_MSM_GET_PARAM: r = get_param(data); break;
+   case DRM_MSM_SET_PARAM: r = 0; break;
+   case DRM_MSM_GEM_NEW: r = gem_new(data); break;
+   case DRM_MSM_GEM_INFO: r = gem_info(data); break;
+   case DRM_MSM_GEM_SUBMIT: r = gem_submit(data); break;
+   case DRM_MSM_GEM_MADVISE: ((struct drm_msm_gem_madvise *)data)->retained = 1; r = 0; break;
+   case DRM_MSM_SUBMITQUEUE_NEW: ((struct drm_msm_submitqueue *)data)->id = 1; r = 0; break;
+   case DRM_MSM_SUBMITQUEUE_QUERY: {
+      struct drm_msm_submitqueue_query *q = data;
+      if (q->data && q->len >= 4)
+         *(uint32_t *)(uintptr_t)q->data = 0; /* no faults */
+      q->len = 4;
+      r = 0;
+      break;
+   }
+   default:
+      marbledrm_log("marbledrm: unhandled msm command %lu\n", idx);
+      r = -EINVAL;
+   }
+   return r;
+}
+
+int
+drmCommandWrite(int fd, unsigned long idx, void *data, unsigned long size)
+{
+   switch (idx) {
+   case DRM_MSM_WAIT_FENCE:
+      return wait_fence(((struct drm_msm_wait_fence *)data)->fence, 5000);
+   case DRM_MSM_GEM_CPU_PREP:
+      /* every BO idle once the last submit finished */
+      return last_fence ? wait_fence(last_fence, 5000) : 0;
+   case DRM_MSM_SUBMITQUEUE_CLOSE:
+      return 0;
+   default:
+      return drmCommandWriteRead(fd, idx, data, size);
+   }
+}
+
+int
+drmIoctl(int fd, unsigned long request, void *arg)
+{
+   (void)fd;
+   (void)arg;
+   if (request == DRM_IOCTL_GEM_CLOSE)
+      return 0; /* not freed: the service has no free yet */
+   marbledrm_log("marbledrm: unhandled ioctl %#lx\n", request);
+   errno = EINVAL;
+   return -1;
+}
+
+static void *mmap_locked(uint64_t offset);
+
+void *
+marbledrm_mmap(int fd, uint64_t offset, size_t size)
+{
+   (void)fd;
+   (void)size;
+   pthread_mutex_lock(&lock);
+   void *m = mmap_locked(offset);
+   pthread_mutex_unlock(&lock);
+   return m;
+}
+
+static void *
+mmap_locked(uint64_t offset)
+{
+   uint32_t h = (uint32_t)(offset >> 12);
+   if (!h || h >= nbo) {
+      marbledrm_log("marbledrm: mmap of unknown offset %#llx\n", (unsigned long long)offset);
+      return (void *)-1;
+   }
+   if (!bo[h].map) {
+      mach_vm_address_t addr = 0;
+      mach_vm_size_t msize = 0;
+      kern_return_t kr = IOConnectMapMemory64(conn, bo[h].khandle, mach_task_self(), &addr, &msize, kIOMapAnywhere);
+      if (kr) {
+         marbledrm_log("marbledrm: map of bo %u (kernel %u) failed (%#x)\n", h, bo[h].khandle, kr);
+         return (void *)-1;
+      }
+      bo[h].map = (void *)addr;
+   }
+   return bo[h].map;
+}
+
+/* prime / syncobj: never offered (drmGetCap says no) */
+int drmPrimeHandleToFD(int fd, uint32_t h, uint32_t flags, int *prime_fd) { (void)fd; (void)h; (void)flags; (void)prime_fd; return -ENOSYS; }
+int drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *h) { (void)fd; (void)prime_fd; (void)h; return -ENOSYS; }
+int drmSyncobjDestroy(int fd, uint32_t h) { (void)fd; (void)h; return -ENOSYS; }
+int drmSyncobjExportSyncFile(int fd, uint32_t h, int *sync_fd) { (void)fd; (void)h; (void)sync_fd; return -ENOSYS; }
+int drmSyncobjFDToHandle(int fd, int obj_fd, uint32_t *h) { (void)fd; (void)obj_fd; (void)h; return -ENOSYS; }
+int drmSyncobjImportSyncFile(int fd, uint32_t h, int sync_fd) { (void)fd; (void)h; (void)sync_fd; return -ENOSYS; }
+int drmSyncobjReset(int fd, const uint32_t *h, uint32_t n) { (void)fd; (void)h; (void)n; return -ENOSYS; }
+
+/* gallium renderonly (KMS display import): built only on KMS systems and
+ * never reached here (the screen is created with ro = NULL) */
+struct renderonly;
+struct renderonly_scanout;
+struct pipe_resource;
+struct renderonly_scanout *renderonly_create_gpu_import_for_resource(struct pipe_resource *rsc, struct renderonly *ro,
+                                                                     void *out_handle);
+void renderonly_scanout_destroy(struct renderonly_scanout *scanout, struct renderonly *ro);
+struct renderonly_scanout *
+renderonly_create_gpu_import_for_resource(struct pipe_resource *rsc, struct renderonly *ro, void *out_handle)
+{
+   (void)rsc;
+   (void)ro;
+   (void)out_handle;
+   return NULL;
+}
+void
+renderonly_scanout_destroy(struct renderonly_scanout *scanout, struct renderonly *ro)
+{
+   (void)scanout;
+   (void)ro;
+}

@@ -1,0 +1,67 @@
+diff --git a/meson.build b/meson.build
+index 2ee1bf0..432c80c 100644
+--- a/meson.build
++++ b/meson.build
+@@ -1065,6 +1065,7 @@ if with_gallium_rusticl or with_microsoft_clc
+ endif
+ 
+ with_gfx_compute = [
++  host_machine.system() == 'darwin',  # marble (iOS): gallium freedreno used directly by MarbleMetal
+   with_any_opengl,
+   with_any_vk,
+   with_clc,
+diff --git a/src/freedreno/drm/freedreno_bo.c b/src/freedreno/drm/freedreno_bo.c
+index 6eda810..36a9bef 100644
+--- a/src/freedreno/drm/freedreno_bo.c
++++ b/src/freedreno/drm/freedreno_bo.c
+@@ -618,8 +618,15 @@ fd_bo_map_os_mmap(struct fd_bo *bo)
+    if (ret) {
+       return NULL;
+    }
++#ifdef __APPLE__
++   /* marble (iOS): BOs live behind the MarbleAccelerator 'marb' client */
++   extern void *marbledrm_mmap(int fd, uint64_t offset, size_t size);
++   void *m = marbledrm_mmap(bo->dev->fd, offset, bo->size);
++   return m == (void *)-1 ? MAP_FAILED : m;
++#else
+    return os_mmap(0, bo->size, PROT_READ | PROT_WRITE, MAP_SHARED,
+                   bo->dev->fd, offset);
++#endif
+ }
+ 
+ /* For internal use only, does not check FD_BO_NOMAP: */
+diff --git a/src/freedreno/meson.build b/src/freedreno/meson.build
+index e8f01b8..3e108bc 100644
+--- a/src/freedreno/meson.build
++++ b/src/freedreno/meson.build
+@@ -22,7 +22,8 @@ subdir('ir2')
+ subdir('ir3')
+ subdir('fdl')
+ 
+-if system_has_kms_drm
++# marble (iOS): the msm backend runs over tools/mesa-ios/marbledrm.c
++if system_has_kms_drm or host_machine.system() == 'darwin'
+   subdir('drm')
+ endif
+ 
+@@ -72,3 +73,6 @@ test('check-xml-includes',
+   args : files('tests/check_xml_includes.py'),
+   suite : ['freedreno'],
+ )
++if host_machine.system() == 'linux'
++  subdir('air2ir3')
++endif
+diff --git a/src/gallium/drivers/freedreno/meson.build b/src/gallium/drivers/freedreno/meson.build
+index b04379b..966955d 100644
+--- a/src/gallium/drivers/freedreno/meson.build
++++ b/src/gallium/drivers/freedreno/meson.build
+@@ -322,3 +322,9 @@ gmemtool = executable(
+   build_by_default : with_tools.contains('freedreno'),
+   install : false,
+ )
++if host_machine.system() == 'linux'
++  subdir('catest')
++endif
++if host_machine.system() == 'darwin'
++  subdir('marble')
++endif

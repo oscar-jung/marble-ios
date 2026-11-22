@@ -1,0 +1,8 @@
+#!/bin/sh
+# Run the marble-mesa container's bison (macOS ships bison 2.3; Mesa needs 3.x).
+# Paths under the repository are rewritten to the container's /w mount.
+R=/Users/jung-yeon-woo/Development/marble-ios
+args=""
+for a in "$@"; do args="$args '$(printf %s "$a" | sed "s|$R|/w|g; s|'|'\\\\''|g")'"; done
+cwd=$(pwd | sed "s|$R|/w|")
+exec docker exec -i -w "$cwd" marble-mesa sh -c "bison $args"

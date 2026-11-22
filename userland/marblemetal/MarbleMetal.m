@@ -449,6 +449,7 @@ new_buffer(void *bytes, unsigned long len, BOOL copy)
 @end
 
 int gpusubmit_run(const char *path);
+int catest_run(const char *test, const char *vs_path, const char *fs_path);
 
 @interface MarbleMetalDevice : _MTLDevice
 @end
@@ -482,6 +483,22 @@ int gpusubmit_run(const char *path);
 			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
 			    dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
 				lg("gpu self-test: %s -> %d", cap.UTF8String, gpusubmit_run(cap.UTF8String));
+#ifdef MARBLE_MESA
+				/* G5 R2: the same CA pipeline through Mesa freedreno on the device */
+				NSString *vs = [[NSBundle bundleWithPath:@"/System/Library/Extensions/MarbleMetal.bundle"]
+				    pathForResource:@"tds4_vs" ofType:@"nir"];
+				NSString *fs = [[NSBundle bundleWithPath:@"/System/Library/Extensions/MarbleMetal.bundle"]
+				    pathForResource:@"tds4_fs" ofType:@"nir"];
+				if (vs && fs) {
+					/* same configuration as the replayed captures (G5-1) */
+					setenv("FD_MESA_DEBUG", "sysmem,noubwc,nolrz", 1);
+					Dl_info di;
+					if (dladdr((const void *)catest_run, &di)) {
+						lg("mesa self-test: bundle image at %p (catest_run %p)", di.dli_fbase, (void *)catest_run);
+					}
+					lg("mesa self-test -> %d", catest_run("tds4", vs.UTF8String, fs.UTF8String));
+				}
+#endif
 			});
 		}
 	});
