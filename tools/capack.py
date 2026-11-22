@@ -9,7 +9,7 @@ NIR serialized (what the device compiles with ir3) and what each stage
 binds. OUTDIR gets p<N>.vs.nir, p<N>.fs.nir, p<N>.{vs,fs}.const (module
 constant data, when present) per unique shader pair and pipelines.json:
 
-  {"<name>": {"pair": N, "vs": {bindings}, "fs": {bindings},
+  {"<name>": {"pair": N, "functions": [vertex, fragment], "vs": {bindings}, "fs": {bindings},
               "varyings": [...], "attributes": [{index, format, offset,
               buffer}], "layouts": [{buffer, stride}], "colors": [{index,
               format, blending, src_rgb, dst_rgb, rgb_op, src_alpha,
@@ -75,7 +75,7 @@ def main():
             e.update({COLOR_KEYS[k]: v for k, v in c.items() if k < len(COLOR_KEYS)})
             colors.append(e)
         pack[name] = {
-            'pair': n, 'vs': bind['vs'], 'fs': bind['fs'], 'varyings': bind['varyings'],
+            'pair': n, 'functions': vf, 'vs': bind['vs'], 'fs': bind['fs'], 'varyings': bind['varyings'],
             'attributes': [{'index': a.get(0, 0), 'format': a.get(1, 0), 'offset': a.get(2, 0),
                             'buffer': a.get(3, 0)} for a in st['attributes']],
             # layout items are indexed by buffer slot; key 0 is the step function (1 per vertex)

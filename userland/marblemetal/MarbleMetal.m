@@ -22,6 +22,8 @@
  */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#import <Metal/Metal.h>
+#import <IOSurface/IOSurfaceRef.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <unistd.h>
@@ -357,6 +359,10 @@ probe_new(const char *proto)
 }
 
 /* Pipeline/function lookups by name: log the name (G4 needs the list) */
+#ifdef MARBLE_MESA
+static id new_function(NSString *name, NSString *specialized);
+#endif
+
 @interface MarbleProbe (Names)
 @end
 
@@ -374,8 +380,17 @@ probe_new(const char *proto)
 - (id)newFunctionWithName:(NSString *)name
 {
 	lg("%s -newFunctionWithName:%s", class_getName(object_getClass(self)), name.UTF8String);
+#ifdef MARBLE_MESA
+	return new_function(name, nil);
+#endif
 	return probe_new("MTLFunction");
 }
+#ifdef MARBLE_MESA
+- (id)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d error:(NSError **)e
+{
+	return new_function(d.name, d.specializedName);
+}
+#endif
 - (NSArray *)functionNames
 {
 	lg("%s -functionNames", class_getName(object_getClass(self)));
@@ -390,8 +405,16 @@ probe_new(const char *proto)
 	void *_ptr;
 	unsigned long _len;
 	BOOL _own;
+	void *_res;     /* gallium buffer over _ptr (R3b), NULL when CPU only */
+	uint64_t _iova;
+	void (^_dealloc)(void *, unsigned long);
+	NSString *_label;
 }
 @end
+
+void mg_resource_free(void *res);
+void *mg_shader(int fragment, const char *path);
+double mg_now_ms(void);
 
 @implementation MarbleBuffer
 + (void)initialize
@@ -411,22 +434,60 @@ probe_new(const char *proto)
 }
 - (unsigned long long)gpuAddress
 {
-	return (unsigned long long)(uintptr_t)_ptr;
+	return _iova ? _iova : (unsigned long long)(uintptr_t)_ptr;
+}
+- (unsigned long)storageMode
+{
+	return 0; /* MTLStorageModeShared */
+}
+- (unsigned long)cpuCacheMode
+{
+	return 0;
+}
+- (unsigned long)resourceOptions
+{
+	return 0;
+}
+- (NSString *)label
+{
+	return _label;
+}
+- (void)setLabel:(NSString *)l
+{
+	[_label release];
+	_label = [l copy];
+}
+- (void *)galliumResource
+{
+	return _res;
 }
 - (void)didModifyRange:(NSRange)r
 {
 }
 - (void)dealloc
 {
+#ifdef MARBLE_MESA
+	if (_res) {
+		mg_resource_free(_res);
+	}
+#endif
 	if (_own) {
 		free(_ptr);
 	}
+	if (_dealloc) {
+		_dealloc(_ptr, _len);
+		[_dealloc release];
+	}
+	[_label release];
 	[super dealloc];
 }
 @end
 
+#ifdef MARBLE_MESA
+#include "MarbleGallium.m"
+#else
 static id
-new_buffer(void *bytes, unsigned long len, BOOL copy)
+new_buffer(void *bytes, unsigned long len, BOOL copy, void (^dealloc)(void *, unsigned long))
 {
 	MarbleBuffer *b = [[MarbleBuffer alloc] init];
 	b->_len = len;
@@ -438,9 +499,11 @@ new_buffer(void *bytes, unsigned long len, BOOL copy)
 		}
 	} else {
 		b->_ptr = bytes;
+		b->_dealloc = dealloc ? [dealloc copy] : nil;
 	}
 	return b;
 }
+#endif
 
 /* ---- the device ---- */
 
@@ -451,8 +514,6 @@ new_buffer(void *bytes, unsigned long len, BOOL copy)
 int gpusubmit_run(const char *path);
 int catest_run(const char *test, const char *vs_path, const char *fs_path);
 int mg_open(void);
-void *mg_shader(int fragment, const char *path);
-double mg_now_ms(void);
 
 @interface MarbleMetalDevice : _MTLDevice
 @end
@@ -504,23 +565,16 @@ double mg_now_ms(void);
 					lg("mesa import self-test -> %d", catest_run("tds4i", vs.UTF8String, fs.UTF8String));
 					/* R3b: compile every pipeline of the CA pack with ir3 on the device */
 					setenv("FD_MESA_DEBUG", "sysmem,noubwc,nolrz,shaderdb,serialc", 1);
-					NSString *pack = @"/System/Library/Extensions/MarbleMetal.bundle/capack";
+					NSString *pack = pack_dir;
 					NSDictionary *pl = [NSJSONSerialization JSONObjectWithData:
 					    [NSData dataWithContentsOfFile:[pack stringByAppendingPathComponent:@"pipelines.json"]]
 					    options:0 error:NULL];
-					NSMutableDictionary *done = [NSMutableDictionary dictionary];
+					/* the shared cache CA's pipelines use (MarbleGallium.m): compiled before CA asks */
+					pack_load();
 					unsigned ok = 0;
 					for (NSString *name in [pl.allKeys sortedArrayUsingSelector:@selector(compare:)]) {
-						NSNumber *pair = pl[name][@"pair"];
-						if (!done[pair]) {
-							double t0 = mg_now_ms();
-							void *v = mg_shader(0, [pack stringByAppendingFormat:@"/p%@.vs.nir", pair].UTF8String);
-							void *f = mg_shader(1, [pack stringByAppendingFormat:@"/p%@.fs.nir", pair].UTF8String);
-							lg("pipeline pair %d (%s): vs %p fs %p, %.0f ms", pair.intValue, name.UTF8String, v, f,
-							    mg_now_ms() - t0);
-							done[pair] = @(v && f);
-						}
-						ok += [done[pair] boolValue];
+						NSArray *sh = pack_compile(pl[name][@"pair"]);
+						ok += [sh[0] pointerValue] && [sh[1] pointerValue];
 					}
 					lg("CA pack: %u/%lu pipelines have shaders", ok, (unsigned long)pl.count);
 				}
@@ -629,29 +683,93 @@ double mg_now_ms(void);
 	return probe_new("MTLLibrary");
 }
 
+#ifdef MARBLE_MESA
+/* ---- R3b: real objects on gallium (MarbleGallium.m) ---- */
+
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d
+{
+	return new_texture(d);
+}
+
+- (id)newTextureWithDescriptor:(MTLTextureDescriptor *)d iosurface:(IOSurfaceRef)s plane:(unsigned long)plane
+{
+	return new_iosurface_texture(d, s, plane);
+}
+
+- (id)newSamplerStateWithDescriptor:(MTLSamplerDescriptor *)d
+{
+	return new_sampler(d);
+}
+
+- (id)newCommandQueue
+{
+	return [[MarbleQueue alloc] init];
+}
+
+- (id)newCommandQueueWithMaxCommandBufferCount:(unsigned long)n
+{
+	return [[MarbleQueue alloc] init];
+}
+
+- (id)newCommandQueueWithDescriptor:(id)d
+{
+	return [[MarbleQueue alloc] init];
+}
+
+- (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d error:(NSError **)e
+{
+	return new_pipeline(d);
+}
+
+- (id)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(unsigned long)o
+    reflection:(id *)r error:(NSError **)e
+{
+	if (r) {
+		*r = nil;
+	}
+	return new_pipeline(d);
+}
+
+- (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d
+    completionHandler:(void (^)(id, NSError *))h
+{
+	id p = new_pipeline(d);
+	h(p, nil);
+	[p release];
+}
+
+- (void)newRenderPipelineStateWithDescriptor:(MTLRenderPipelineDescriptor *)d options:(unsigned long)o
+    completionHandler:(void (^)(id, id, NSError *))h
+{
+	id p = new_pipeline(d);
+	h(p, nil, nil);
+	[p release];
+}
+#else
 - (id)newTextureWithDescriptor:(id)d
 {
 	lg("MarbleMetalDevice -newTextureWithDescriptor: %s", [[d description] UTF8String]);
 	return probe_new("MTLTexture");
 }
+#endif
 
 - (id)newBufferWithLength:(unsigned long)len options:(unsigned long)opt
 {
 	lg("MarbleMetalDevice -newBufferWithLength:%lu options:%lx", len, opt);
-	return new_buffer(NULL, len, YES);
+	return new_buffer(NULL, len, YES, nil);
 }
 
 - (id)newBufferWithBytes:(const void *)bytes length:(unsigned long)len options:(unsigned long)opt
 {
 	lg("MarbleMetalDevice -newBufferWithBytes:length:%lu options:%lx", len, opt);
-	return new_buffer((void *)bytes, len, YES);
+	return new_buffer((void *)bytes, len, YES, nil);
 }
 
 - (id)newBufferWithBytesNoCopy:(void *)bytes length:(unsigned long)len options:(unsigned long)opt
     deallocator:(void (^)(void *, unsigned long))d
 {
 	lg("MarbleMetalDevice -newBufferWithBytesNoCopy:%p length:%lu options:%lx", bytes, len, opt);
-	return new_buffer(bytes, len, NO);
+	return new_buffer(bytes, len, NO, d);
 }
 
 /*

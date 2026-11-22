@@ -380,3 +380,31 @@ R3(실제 MTLDevice)를 네 단계로 나눔:
 - 잡은 문제: `lg()`는 printf 형식인데 `%@`(NSNumber)를 넘겨 SIGSEGV → `%d`
 - 아직: shaderdb 통계가 디버그 콜백으로 안 옴(비동기 컴파일 큐 추정)
 - 다음: **R3b-2** — MTLBuffer/MTLTexture/큐/커맨드 버퍼를 gallium 위에, 이름으로 팩 파이프라인 찾기
+
+### 2026-11-22 — G5 R3b-2: MarbleMetal 객체를 gallium 위로 (`build-local/logs/gpuobj-1.log`)
+
+- `userland/marblemetal/MarbleGallium.m` (MarbleMetal.m이 `MARBLE_MESA`일 때 include), `mgpu.c`에 자원·샘플러·fence API
+  - **MTLBuffer**: 페이지 정렬 task 메모리를 R3a 경로로 GPU에 import. `-contents`는 CPU 메모리, `-gpuAddress`는 GPU VA. NoCopy는 호출자 페이지를 그대로 import
+  - **MTLTexture**: 디스크립터 → gallium 텍스처(타일). IOSurface 평면과 `newLinearTextureWithDescriptor`(버퍼 위 텍스처)는 선형 메모리 import. `replaceRegion` → `texture_subdata`
+  - **MTLSamplerState** → gallium 샘플러 CSO
+  - **큐/커맨드 버퍼**: commit = gallium flush + fence → scheduled 핸들러, 직렬 큐가 fence를 기다린 뒤 completed 핸들러
+  - **함수/파이프라인**: `newFunctionWithDescriptor`가 이름을 기억. `newRenderPipelineStateWithDescriptor`가 label, 아니면 (vertex, fragment) 이름으로 팩을 찾음. 팩 셰이더는 쌍마다 한 번 컴파일해 공유(부팅 때 미리)
+  - 인코더는 아직 프로브(R3c)
+- **기기 결과**: 크래시 없음. backboardd 첫 커맨드 버퍼 commit까지 진행(로그 창 300 s에서 끝남)
+- **알게 된 것**:
+  - CA는 파이프라인을 두 경로로 만듦
+    - pipelinelib 이름(PBGRA…, 팩 21개)
+    - 디스크립터 + `default.metallib`의 범용 함수(`fixed_vert_lph_spc` + `fixed_frag_lph_cpf`, function constant로 특수화; label `com.apple.coreanimation.draw.Pw30rBsov_TcimXhfcx_Igrn` 등)
+    - 팩에서 찾은 건 블러 3개(`downsample_4/8`, `narrow_blur_19`)뿐
+  - 화면 경로는 **XR 형식**
+    - 554 `BGR10_XR`, 550(SDK에 없는 비공개 형식, label의 `b3a8`)
+    - 둘 다 아직 gallium 형식 없음
+  - 커널 GPU 메모리 관리가 부족
+    - 페이지 테이블 풀 64장(최대 128 MiB)
+    - VA는 bump 할당이고 해제 없음
+    - → import `kIOReturnNoMemory`(0xe00002bd)
+  - 일부 import `kIOReturnVMError`(0xe00002c8): 읽기 전용 페이지를 `kIODirectionInOut`으로 prepare한 것으로 추정
+- 다음:
+  - **R3b-3** 커널 BO 해제·VA 재사용·큰 테이블 풀, 읽기 전용 import
+  - 디스크립터 파이프라인(function constant 특수화)을 기기에서 air2nir로 컴파일, 또는 팩을 label 기준으로 확장
+  - XR 형식 결정

@@ -6,6 +6,7 @@
  * pack (tools/capack.py: NIR serialized on the host, compiled by ir3 here).
  * Grows into buffers, textures, command buffers and encoders as R3 goes on.
  */
+#include <pthread.h>
 #include <stdarg.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -22,9 +23,14 @@
 #include "pipe/p_state.h"
 #include "frontend/drm_driver.h"
 #include "freedreno_drm_public.h"
+#include "freedreno_resource.h"
+#include "drm-uapi/drm_fourcc.h"
 #include "util/blob.h"
 #include "util/driconf.h"
 #include "util/u_debug.h"
+#include "util/box.h"
+#include "util/format/u_format.h"
+#include "util/u_inlines.h"
 #include "util/xmlconfig.h"
 
 extern void marbledrm_log(const char *fmt, ...);
@@ -35,6 +41,23 @@ struct pipe_context *mg_pipe;
 int mg_open(void);
 void *mg_shader(int fragment, const char *path);
 double mg_now_ms(void);
+unsigned mg_format(unsigned mtl);
+void *mg_buffer_new(size_t size, void **map, uint64_t *iova);
+void *mg_buffer_import(void *ptr, size_t size, uint64_t *iova);
+void *mg_texture_new(unsigned mtl_format, unsigned type, unsigned w, unsigned h, unsigned d, unsigned layers,
+                     unsigned levels, unsigned samples, int render_target);
+void *mg_texture_import(void *ptr, size_t size, unsigned mtl_format, unsigned w, unsigned h, unsigned stride);
+int mg_texture_upload(void *tex, unsigned level, unsigned slice, unsigned x, unsigned y, unsigned z, unsigned w,
+                      unsigned h, unsigned d, const void *bytes, unsigned stride, unsigned layer_stride);
+void mg_resource_free(void *res);
+void *mg_sampler_new(unsigned min, unsigned mag, unsigned mip, unsigned s, unsigned t, unsigned r, float lod_min,
+                     float lod_max, unsigned aniso, int normalized);
+void *mg_flush(void);
+int mg_fence_wait(void *fence, uint64_t timeout_ns);
+void mg_fence_free(void *fence);
+
+/* one gallium context per process: every call that touches it holds this */
+static pthread_mutex_t mg_mutex = PTHREAD_MUTEX_INITIALIZER;
 
 double
 mg_now_ms(void)
@@ -56,8 +79,19 @@ debug_message(void *data, unsigned *id, enum util_debug_type type, const char *f
    marbledrm_log("mgpu: %s\n", buf);
 }
 
+static int mg_open_locked(void);
+
 int
 mg_open(void)
+{
+   pthread_mutex_lock(&mg_mutex);
+   int r = mg_open_locked();
+   pthread_mutex_unlock(&mg_mutex);
+   return r;
+}
+
+static int
+mg_open_locked(void)
 {
    if (mg_pipe)
       return 0;
@@ -126,5 +160,259 @@ mg_shader(int fragment, const char *path)
    assign_io(s);
    mg_screen->finalize_nir(mg_screen, s, true);
    struct pipe_shader_state ss = { .type = PIPE_SHADER_IR_NIR, .ir.nir = s };
-   return fragment ? mg_pipe->create_fs_state(mg_pipe, &ss) : mg_pipe->create_vs_state(mg_pipe, &ss);
+   pthread_mutex_lock(&mg_mutex);
+   void *cso = fragment ? mg_pipe->create_fs_state(mg_pipe, &ss) : mg_pipe->create_vs_state(mg_pipe, &ss);
+   pthread_mutex_unlock(&mg_mutex);
+   return cso;
+}
+
+/* ---- MTLPixelFormat -> pipe_format (0: not supported yet, the caller logs it) ---- */
+
+unsigned
+mg_format(unsigned mtl)
+{
+   switch (mtl) {
+   case 1: return PIPE_FORMAT_A8_UNORM;
+   case 10: return PIPE_FORMAT_R8_UNORM;
+   case 11: return PIPE_FORMAT_R8_SRGB;
+   case 12: return PIPE_FORMAT_R8_SNORM;
+   case 13: return PIPE_FORMAT_R8_UINT;
+   case 20: return PIPE_FORMAT_R16_UNORM;
+   case 25: return PIPE_FORMAT_R16_FLOAT;
+   case 30: return PIPE_FORMAT_R8G8_UNORM;
+   case 32: return PIPE_FORMAT_R8G8_SNORM;
+   case 40: return PIPE_FORMAT_B5G6R5_UNORM;
+   case 53: return PIPE_FORMAT_R32_UINT;
+   case 55: return PIPE_FORMAT_R32_FLOAT;
+   case 60: return PIPE_FORMAT_R16G16_UNORM;
+   case 65: return PIPE_FORMAT_R16G16_FLOAT;
+   case 70: return PIPE_FORMAT_R8G8B8A8_UNORM;
+   case 71: return PIPE_FORMAT_R8G8B8A8_SRGB;
+   case 72: return PIPE_FORMAT_R8G8B8A8_SNORM;
+   case 73: return PIPE_FORMAT_R8G8B8A8_UINT;
+   case 80: return PIPE_FORMAT_B8G8R8A8_UNORM;
+   case 81: return PIPE_FORMAT_B8G8R8A8_SRGB;
+   case 90: return PIPE_FORMAT_R10G10B10A2_UNORM;
+   case 92: return PIPE_FORMAT_R11G11B10_FLOAT;
+   case 93: return PIPE_FORMAT_R9G9B9E5_FLOAT;
+   case 94: return PIPE_FORMAT_B10G10R10A2_UNORM;
+   case 105: return PIPE_FORMAT_R32G32_FLOAT;
+   case 110: return PIPE_FORMAT_R16G16B16A16_UNORM;
+   case 115: return PIPE_FORMAT_R16G16B16A16_FLOAT;
+   case 125: return PIPE_FORMAT_R32G32B32A32_FLOAT;
+   case 250: return PIPE_FORMAT_Z16_UNORM;
+   case 252: return PIPE_FORMAT_Z32_FLOAT;
+   case 253: return PIPE_FORMAT_S8_UINT;
+   case 255: return PIPE_FORMAT_Z24_UNORM_S8_UINT;
+   case 260: return PIPE_FORMAT_Z32_FLOAT_S8X24_UINT;
+   default: return PIPE_FORMAT_NONE;
+   }
+}
+
+/* ---- resources ---- */
+
+static uint64_t
+iova_of(struct pipe_resource *r)
+{
+   return fd_bo_get_iova(fd_resource(r)->bo);
+}
+
+/* MTLBuffer: GPU memory mapped for the CPU for the buffer's lifetime (-contents) */
+void *
+mg_buffer_new(size_t size, void **map, uint64_t *iova)
+{
+   if (mg_open())
+      return NULL;
+   pthread_mutex_lock(&mg_mutex);
+   struct pipe_resource *r = pipe_buffer_create(mg_screen, PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_INDEX_BUFFER |
+                                                PIPE_BIND_CONSTANT_BUFFER | PIPE_BIND_SHADER_BUFFER,
+                                                PIPE_USAGE_STAGING, size ? size : 1);
+   struct pipe_transfer *xfer = NULL;
+   void *p = r ? pipe_buffer_map(mg_pipe, r, PIPE_MAP_READ_WRITE | PIPE_MAP_PERSISTENT | PIPE_MAP_COHERENT |
+                                 PIPE_MAP_UNSYNCHRONIZED, &xfer) : NULL;
+   pthread_mutex_unlock(&mg_mutex);
+   if (!p) {
+      pipe_resource_reference(&r, NULL);
+      return NULL;
+   }
+   /* the transfer stays: freedreno maps the bo itself, unmapping would not move data */
+   *map = p;
+   *iova = iova_of(r);
+   return r;
+}
+
+static struct pipe_resource *
+import(void *ptr, size_t size, const struct pipe_resource *tmpl, unsigned stride, unsigned usage)
+{
+   extern int marbledrm_import(void *ptr, size_t size);
+   if (mg_open())
+      return NULL;
+   int tok = marbledrm_import(ptr, size);
+   if (tok < 0)
+      return NULL;
+   struct winsys_handle wh = { .type = WINSYS_HANDLE_TYPE_FD, .handle = (unsigned)tok, .stride = stride,
+                               .modifier = DRM_FORMAT_MOD_LINEAR };
+   pthread_mutex_lock(&mg_mutex);
+   struct pipe_resource *r = mg_screen->resource_from_handle(mg_screen, tmpl, &wh, usage);
+   pthread_mutex_unlock(&mg_mutex);
+   return r;
+}
+
+/* MTLBuffer over the caller's pages (newBufferWithBytesNoCopy): page aligned */
+void *
+mg_buffer_import(void *ptr, size_t size, uint64_t *iova)
+{
+   struct pipe_resource t = { .target = PIPE_BUFFER, .format = PIPE_FORMAT_R8_UNORM, .width0 = size,
+                              .height0 = 1, .depth0 = 1, .array_size = 1,
+                              .bind = PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_CONSTANT_BUFFER };
+   struct pipe_resource *r = import(ptr, size, &t, size, PIPE_HANDLE_USAGE_SHADER_WRITE);
+   if (r)
+      *iova = iova_of(r);
+   return r;
+}
+
+/* MTLTextureType: 0 1D, 1 1DArray, 2 2D, 3 2DArray, 4 2DMS, 5 Cube, 6 CubeArray, 7 3D, 9 TextureBuffer */
+static enum pipe_texture_target
+target_of(unsigned type)
+{
+   switch (type) {
+   case 0: return PIPE_TEXTURE_1D;
+   case 1: return PIPE_TEXTURE_1D_ARRAY;
+   case 3: return PIPE_TEXTURE_2D_ARRAY;
+   case 5: return PIPE_TEXTURE_CUBE;
+   case 6: return PIPE_TEXTURE_CUBE_ARRAY;
+   case 7: return PIPE_TEXTURE_3D;
+   case 9: return PIPE_BUFFER;
+   default: return PIPE_TEXTURE_2D;
+   }
+}
+
+static unsigned
+bind_of(enum pipe_format f, int render_target)
+{
+   unsigned b = PIPE_BIND_SAMPLER_VIEW;
+   if (render_target)
+      b |= util_format_is_depth_or_stencil(f) ? PIPE_BIND_DEPTH_STENCIL : PIPE_BIND_RENDER_TARGET;
+   return b;
+}
+
+void *
+mg_texture_new(unsigned mtl_format, unsigned type, unsigned w, unsigned h, unsigned d, unsigned layers,
+               unsigned levels, unsigned samples, int render_target)
+{
+   enum pipe_format f = mg_format(mtl_format);
+   if (!f || mg_open())
+      return NULL;
+   struct pipe_resource t = {
+      .target = target_of(type), .format = f, .width0 = w ? w : 1, .height0 = h ? h : 1, .depth0 = d ? d : 1,
+      .array_size = (layers ? layers : 1) * (type == 5 || type == 6 ? 6 : 1), .last_level = levels ? levels - 1 : 0,
+      .nr_samples = samples > 1 ? samples : 0, .bind = bind_of(f, render_target), .usage = PIPE_USAGE_DEFAULT,
+   };
+   pthread_mutex_lock(&mg_mutex);
+   struct pipe_resource *r = mg_screen->resource_create(mg_screen, &t);
+   pthread_mutex_unlock(&mg_mutex);
+   return r;
+}
+
+/* IOSurface plane (or any linear task memory) as a 2D texture */
+void *
+mg_texture_import(void *ptr, size_t size, unsigned mtl_format, unsigned w, unsigned h, unsigned stride)
+{
+   enum pipe_format f = mg_format(mtl_format);
+   if (!f)
+      return NULL;
+   struct pipe_resource t = { .target = PIPE_TEXTURE_2D, .format = f, .width0 = w, .height0 = h, .depth0 = 1,
+                              .array_size = 1, .bind = bind_of(f, 1) };
+   return import(ptr, size, &t, stride, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
+}
+
+/* -replaceRegion:...: CPU bytes into one level/slice */
+int
+mg_texture_upload(void *tex, unsigned level, unsigned slice, unsigned x, unsigned y, unsigned z, unsigned w,
+                  unsigned h, unsigned d, const void *bytes, unsigned stride, unsigned layer_stride)
+{
+   struct pipe_resource *r = tex;
+   struct pipe_box box;
+   if (r->target == PIPE_TEXTURE_3D)
+      u_box_3d(x, y, z, w, h, d, &box);
+   else
+      u_box_3d(x, y, slice, w, h, 1, &box);
+   pthread_mutex_lock(&mg_mutex);
+   mg_pipe->texture_subdata(mg_pipe, r, level, PIPE_MAP_WRITE, &box, bytes, stride, layer_stride);
+   pthread_mutex_unlock(&mg_mutex);
+   return 0;
+}
+
+void
+mg_resource_free(void *res)
+{
+   struct pipe_resource *r = res;
+   pthread_mutex_lock(&mg_mutex);
+   pipe_resource_reference(&r, NULL);
+   pthread_mutex_unlock(&mg_mutex);
+}
+
+/* ---- samplers: MTLSamplerDescriptor fields ---- */
+
+static unsigned
+wrap_of(unsigned m)
+{
+   switch (m) {
+   case 1: return PIPE_TEX_WRAP_MIRROR_CLAMP_TO_EDGE;
+   case 2: return PIPE_TEX_WRAP_REPEAT;
+   case 3: return PIPE_TEX_WRAP_MIRROR_REPEAT;
+   case 4: case 5: return PIPE_TEX_WRAP_CLAMP_TO_BORDER; /* ClampToZero: border 0 */
+   default: return PIPE_TEX_WRAP_CLAMP_TO_EDGE;
+   }
+}
+
+void *
+mg_sampler_new(unsigned min, unsigned mag, unsigned mip, unsigned s, unsigned t, unsigned r, float lod_min,
+               float lod_max, unsigned aniso, int normalized)
+{
+   if (mg_open())
+      return NULL;
+   struct pipe_sampler_state ss = {
+      .wrap_s = wrap_of(s), .wrap_t = wrap_of(t), .wrap_r = wrap_of(r),
+      .min_img_filter = min ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST,
+      .mag_img_filter = mag ? PIPE_TEX_FILTER_LINEAR : PIPE_TEX_FILTER_NEAREST,
+      .min_mip_filter = mip == 2 ? PIPE_TEX_MIPFILTER_LINEAR : mip == 1 ? PIPE_TEX_MIPFILTER_NEAREST
+                                                                          : PIPE_TEX_MIPFILTER_NONE,
+      .max_anisotropy = aniso > 1 ? (aniso > 16 ? 16 : aniso) : 0,
+      .unnormalized_coords = !normalized,
+      .min_lod = lod_min, .max_lod = mip ? lod_max : 0,
+   };
+   pthread_mutex_lock(&mg_mutex);
+   void *cso = mg_pipe->create_sampler_state(mg_pipe, &ss);
+   pthread_mutex_unlock(&mg_mutex);
+   return cso;
+}
+
+/* ---- command buffers: flush everything recorded so far, wait off the lock ---- */
+
+void *
+mg_flush(void)
+{
+   struct pipe_fence_handle *fence = NULL;
+   if (mg_open())
+      return NULL;
+   pthread_mutex_lock(&mg_mutex);
+   mg_pipe->flush(mg_pipe, &fence, 0);
+   pthread_mutex_unlock(&mg_mutex);
+   return fence;
+}
+
+int
+mg_fence_wait(void *fence, uint64_t timeout_ns)
+{
+   if (!fence)
+      return 1;
+   return mg_screen->fence_finish(mg_screen, NULL, fence, timeout_ns);
+}
+
+void
+mg_fence_free(void *fence)
+{
+   struct pipe_fence_handle *f = fence;
+   mg_screen->fence_reference(mg_screen, &f, NULL);
 }
