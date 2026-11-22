@@ -1,0 +1,122 @@
+marble: touch SE4/GPI/SMMU state copied from the live Android (gpi-21..23)
+
+regdump of the running Android (tools/regdump): SE4 keeps SE_GENI_DMA_MODE_EN 1,
+GSI_EVENT_EN 0xf, SE_IRQ_EN 0 (1022 had them reversed); the GPI stream
+gets a context bank with CBAR VMID 0, ACTLR 3, coherent SCTLR attributes
+(0x0a5f00xx) and S2CR SHCFG 3. Test mode (marbletouchgsi>=3) dumps the
+same windows before the first GO and keeps the CPU idle after it.
+
+--- a/bsd/dev/marble_touch.c	2026-11-22 19:54:08
++++ b/bsd/dev/marble_touch.c	2026-11-22 19:54:08
+@@ -569,8 +569,13 @@
+ 	mwr(cb, 0x30, (1u << 23) | (3u << 12) | (1u << 10) | (1u << 8) | 32u);
+ 	mwr(cb, 0x38, 0xff | 0x04 << 8 | 0x44 << 16);
+ 	mwr(gr1, 0x800 + 4 * (uint32_t)cbn, 1);                                /* CBA2R: VA64 */
+-	/* CBAR VMID cbn + 1 as Linux arm-smmu; VMID 3 (HLOS) made no difference (gpi-19). Boot-arg marblecbvmid. */
+-	uint32_t vmid = (uint32_t)cbn + 1;
++	/*
++	 * Context bank as Android programs it for this stream (regdump of the
++	 * live apps SMMU: SMR 5 = 0x5b6 -> S2CR 0x305 -> CB 5, CBAR 0x1f300 =
++	 * VMID 0, ACTLR 3, SCTLR 0x0a5f00e7 = coherent: MEMATTR 0xf + MTCFG,
++	 * SHCFG 1, RACFG/WACFG 2). Boot-arg marblecbvmid overrides the VMID.
++	 */
++	uint32_t vmid = 0;
+ 	PE_parse_boot_argn("marblecbvmid", &vmid, sizeof(vmid));
+ 	mwr(gr1, 0x000 + 4 * (uint32_t)cbn, (1u << 16) | (3u << 8) | (0xfu << 12) | (vmid & 0xff));
+ 	mwr(sm, 0x64, vmid & 0xff);                                             /* TLBIVMID */
+@@ -578,8 +583,9 @@
+ 	for (int i = 0; i < 10000 && (mrd(sm, 0x74) & 1); i++) {
+ 		delay(1);
+ 	}
+-	mwr(cb, 0x00, (1u << 6) | (1u << 5) | (1u << 2) | (1u << 1) | 1u);
+-	mwr(sm, 0xc00 + 4 * (uint32_t)freei, (uint32_t)cbn);                  /* S2CR: translate */
++	mwr(cb, 0x04, 3);                                                     /* ACTLR as Android */
++	mwr(cb, 0x00, 0x0a5f0000u | (1u << 6) | (1u << 5) | (1u << 2) | (1u << 1) | 1u);   /* no stall (CFCFG 0) */
++	mwr(sm, 0xc00 + 4 * (uint32_t)freei, (3u << 8) | (uint32_t)cbn);     /* S2CR: translate, SHCFG 3 as Android */
+ 	/*
+ 	 * marblesmrmask: catch neighbouring streams too (e.g. 0x5a0/0x1f covers
+ 	 * the QUP0 wrapper 0x5a3 and GPI 0x5b6), so a stray stream faults in our
+@@ -716,22 +722,15 @@
+ 	}
+ 	tx_wp = rx_wp = 0;
+ 	/*
+-	 * SE4 for GSI the way the shipped kernel does it (spi-msm-geni.c
+-	 * spi_geni_mas_setup -> msm geni_se_init -> geni_se_io_set_mode):
+-	 * SE DMA mode OFF and GSI_EVENT_EN 0. Upstream's geni_se_select_gpi_mode
+-	 * (DMA_MODE_EN 1, GSI events on) instead made SE4 master memory itself at
+-	 * GO through the QUP wrapper stream 0x5a3 -> SoC reset (gpi-4..14).
++	 * SE4 for GSI as the shipped Android leaves it during touch (regdump of
++	 * 0x990000 on Android, regdump-se4.txt): SE_GENI_DMA_MODE_EN 1,
++	 * SE_GSI_EVENT_EN 0xf, SE_IRQ_EN 0 (= upstream geni_se_select_gpi_mode).
+ 	 */
+-	uint32_t dme = mrd(se, SE_GENI_DMA_MODE_EN), gev = mrd(se, SE_GSI_EVENT_EN);
+ 	mwr(se, SE_GENI_M_IRQ_CLEAR, 0xffffffff);
+ 	mwr(se, SE_GENI_S_IRQ_CLEAR, 0xffffffff);
+-	mwr(se, SE_IRQ_EN, mrd(se, SE_IRQ_EN) | 0xf);
+-	mwr(se, SE_GENI_DMA_MODE_EN, dme & ~1u);
+-	mwr(se, SE_GSI_EVENT_EN, 0);
+-	mwr(se, SE_GENI_RX_WATERMARK, 0);
+-	mwr(se, SE_GENI_RX_RFR_WM, tx_depth - 2);
+-	printf("MARBLE TOUCH: SE4 gsi setup: dma_mode_en %#x -> %#x, gsi_event_en %#x -> %#x\n", dme,
+-	    mrd(se, SE_GENI_DMA_MODE_EN), gev, mrd(se, SE_GSI_EVENT_EN));
++	mwr(se, SE_IRQ_EN, 0);
++	mwr(se, SE_GENI_DMA_MODE_EN, 1);
++	mwr(se, SE_GSI_EVENT_EN, 0xf);
+ 	printf("MARBLE TOUCH: gpi up: tx %#x rx %#x ev %#x\n", mrd(gpi, CH_CTX(0)), mrd(gpi, CH_CTX(1)), mrd(gpi, EV_CTX));
+ 	return 0;
+ }
+@@ -786,6 +785,30 @@
+ }
+ 
+ static int spi_gsi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len);
++
++/* Same windows as tools/regdump on Android, for a side-by-side diff. */
++static void
++regs_dump(const char *tag)
++{
++	static const uint32_t win[][2] = {
++		{ 0x000, 0x80 }, { 0x200, 0x90 }, { 0x600, 0x60 }, { 0x800, 0x20 }, { 0xc00, 0x40 }, { 0xe00, 0x50 },
++	};
++	for (unsigned w = 0; w < sizeof(win) / sizeof(win[0]); w++) {
++		for (uint32_t o = win[w][0]; o < win[w][0] + win[w][1]; o += 16) {
++			printf("MARBLE REGS %s: %08x: %08x %08x %08x %08x\n", tag, SE4_PA + o, mrd(se, o), mrd(se, o + 4),
++			    mrd(se, o + 8), mrd(se, o + 12));
++		}
++	}
++	for (uint32_t k = 0; k < 2; k++) {
++		for (uint32_t o = 0; o < 0x80; o += 16) {
++			uint32_t b = CH_CTX(k) + o;
++			printf("MARBLE REGS %s: gpi ch%u+%02x: %08x %08x %08x %08x\n", tag, k, o, mrd(gpi, b), mrd(gpi, b + 4),
++			    mrd(gpi, b + 8), mrd(gpi, b + 12));
++		}
++	}
++	printf("MARBLE REGS %s: gcc vote %08x s4 cbcr %08x rcg %08x %08x dfsr %08x\n", tag, mrd(gcc, GCC_VOTE),
++	    mrd(gcc, 0x274dc), mrd(gcc, GCC_S4_RCG), mrd(gcc, GCC_S4_RCG + 4), mrd(gcc, GCC_S4_RCG + 0x14));
++}
+ static uint32_t gsi_ieot = 1u << 9;     /* marbletouchgsi=5: no completion events (no GPI writes) */
+ 
+ /*
+@@ -886,15 +909,20 @@
+ 	if (rx) {
+ 		mwr(gpi, CH_DB(1), (uint32_t)(gb_dev + GB_RX + rx_wp * RING_EL));
+ 	}
+-	if (first) {
++	if (first && gsi_mode_arg >= 3) {
++		regs_dump("before-go");
++		msleep_(1500);         /* let the USB log drain before the doorbell */
+ 		TMARK("ring db tx (rx rp %u)\n", ring_idx(CH_CTX(1), GB_RX));
+ 	}
+ 	mwr(gpi, CH_DB(0), (uint32_t)(gb_dev + GB_TX + tx_wp * RING_EL));
+-	if (first) {
++	if (first && gsi_mode_arg >= 3) {
++		msleep_(2000);         /* no register access while the first transfer runs */
++		TMARK("2 s after the tx doorbell, cpu idle meanwhile\n");
++		msleep_(500);
+ 		TMARK("doorbells rung: tx rp %u rx rp %u, ch0 %#x, fsr %#x\n", ring_idx(CH_CTX(0), GB_TX),
+ 		    ring_idx(CH_CTX(1), GB_RX), mrd(gpi, CH_CTX(0)), mrd(apps_cb, 0x58));
+-		first = 0;
+ 	}
++	first = 0;
+ 	int ok = 0;
+ 	for (int i = 0; i < 100000 && !ok; i++) {
+ 		ok = ring_idx(CH_CTX(0), GB_TX) == tx_wp && (!rx || ring_idx(CH_CTX(1), GB_RX) == rx_wp);

@@ -703,3 +703,19 @@ ios-sweet 패치를 적용한 트리(`xnu-8796.141.3` + 0001–0081 + 1000)를 �
   - **RX 전용 GO**(GPI가 SE4에 TX 데이터를 쓰지 않음)도 리셋. CBAR VMID 3(HLOS)도 리셋 → SE4 엔진이 GO를 실행하는 것 자체가 원인
   - 리셋 후 Android 커맨드라인 `bootinfo.pdreason=0x2` (평소 재부팅은 0x80). GPU CP 리셋(cp-6, SCM 조리개로 해결)과 같은 값 → 보안 쪽(TZ/하이퍼바이저)이 일으킨 리셋으로 보임
 - 결론: 소프트웨어 순서는 이제 순정과 같음. 남은 차이는 SE4/QUP의 **하드웨어 상태** (부트로더 이후 Android가 바꾸는 것, 혹은 TZ 쪽 설정) → 터치 동작 중인 Android에서 SE4(0x990000)·GPI gpii 0·apps SMMU CB·GCC S4 레지스터를 읽어 비교해야 함 (루트 필요)
+
+### 2026-11-22 — 터치 5단계: 동작 중인 Android의 레지스터와 비교 (KernelSU, `tools/regdump`, 패치 1023)
+
+- 방법: KernelSU(`boot_a` LKM 패치)로 루트 → `tools/regdump`(읽기 전용 커널 모듈, android12-5.10 트리로 빌드, CRC는 순정 OTA `vendor_dlkm`의 모듈 317개에서 뽑은 `Module.symvers`) → 영역별로 한 번씩 `insmod`, 매번 `sync` (크래시 때 루트 허용 목록이 날아갔음)
+  - 주의: SMR 창을 0x1d0으로 읽으면(마지막 SMR 0x1c4 너머) 기기가 재부팅됨. 정확한 길이로는 문제없음
+- Android 쪽 결과 (터치 동작 중, `build-local/logs/regdump-*.txt`):
+  - GPI: **gpii 0** 사용 확인. 링은 IOVA 0x1f0000–0x1f3000, 전송 다수 완료
+  - SE4: `DMA_MODE_EN 1`, `GSI_EVENT_EN 0xf`, `SE_IRQ_EN 0` → 1022의 msm 추정(0/0)은 틀렸음, 원래(업스트림) 값이 맞았음
+  - GCC: S4 = 투표 비트 14 (gcc-waipio 확인, 우리와 같음). 스냅샷 때 Android는 S4가 쉬는 중
+  - apps SMMU: SMR 5 = 0x5b6 → S2CR 0x305 → **CB 5**: CBAR `0x1f300` (**VMID 0**), ACTLR 3, SCTLR `0x0a5f00e7`(일관성 속성 MEMATTR/MTCFG/SHCFG/RACFG/WACFG, 폴트 시 stall), TCR WB·inner shareable 워크. 래퍼 0x5a3은 SMR 0 → CB 0
+- 우리 쪽을 Android와 똑같이 맞춤: SE4 모드, CB(VMID 0, ACTLR, SCTLR 속성, S2CR SHCFG). GO 직전 레지스터 덤프를 나란히 비교 → CONFIG0이 덮어쓰는 값(패킹, 워드 길이, 클록 인덱스/분주)과 남은 전송 상태 말고는 같음
+- **그래도 첫 GO 뒤 리셋**: 도어벨 뒤 2초 동안 CPU가 레지스터를 전혀 건드리지 않아도 리셋 → 하드웨어 동작 자체에서 일어남
+- 남은 차이 (레지스터로 안 보이는 것):
+  - SMR/CB 번호: Android 5/5, 우리 112/74
+  - 부팅 경로: Android는 Gunyah 아래 정식 HLOS VM. 우리 XNU는 같은 ABL에서 시작하지만, 하이퍼바이저가 우리 VM에 무엇을 허용하는지(디바이스 S2, QUP 접근)가 다를 수 있음
+  - GPU도 SCM 조리개 호출 전에는 같은 종류의 보안 리셋(`pdreason 0x2`)을 냈음
