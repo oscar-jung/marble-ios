@@ -630,3 +630,12 @@ ios-sweet 패치를 적용한 트리(`xnu-8796.141.3` + 0001–0081 + 1000)를 �
 - 막힌 곳: backboardd가 `IOAcceleratorES`(GPU)를 계속 찾음 → 0개 (수백 번 재시도). 렌더러가 없어 화면 합성 단계로 못 넘어감 → **다음 목표 = GPU(IOAcceleratorES) 경로**
 - 반복 크래시(무해, 나중에): fairplayd.H2, bluetoothd 재시작 루프 (각 55회 / 10분)
 - 참고: 재시작 루프 때문에 usblog `--quiet-secs`가 끝나지 않음 → 수동 중지. host python은 `build-local/venv/bin/python` 사용 (시스템 python에 pyusb 없음)
+
+### 2026-11-22 — 하드웨어 버튼 (XNU 1017) ✅ (`build-local/logs/keys-2.log`)
+
+- ios-sweet `sweet_keys.c`(SPMI PMIC arbiter v5, 읽기 전용 폴링)에 marble 분기: **arbiter v7** (ukee DT `spmi0_bus`: cnfg `0xc42d000`, core `0xc400000`, obsrvr `0xc440000`; Linux spmi-pmic-arb.c v7 — APID 맵 core+0x2000+4n, 소유 테이블 cnfg+4n, 관찰 채널 obsrvr+0x20×apid)
+- 키 (marble DTBO): 전원 = PMK8350 SID 0 PON_HLOS `0x1300` RT bit 7, 볼륨 다운 = RESIN bit 6, 볼륨 업 = PM8350 SID 1 GPIO6 `0x8d00` (풀업, 누르면 low)
+- 1차: APID 768개 > 예전 상한 512 → "unsupported" → 상한 1024 (v7 최대)
+- 결과: `arb=0x70000000 apids=768 pon-apid=407 gpio-apid=434`, GPIO6 입력·enable 확인. 사용자가 세 키를 누름 → `key=0/1/2 down/up` → `SWEET HID: key 0x30 / 0xe9 / 0xea` (전원 / 볼륨 업 / 볼륨 다운) → backboardd 클라이언트 1개로 전달, 전원 키로 화면 켜짐
+- 이미지: `make -C shim xnu-ui XNU_CMDLINE="… sweettouch=0 …"` (sweetkeys 기본값 1)
+
