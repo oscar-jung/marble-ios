@@ -1,0 +1,349 @@
+marble: touch GSI bisect tools (gpi-5..13)
+
+Boot-args marbletouchgsi=2 (NOOP TRE), 3 (CONFIG0 alone, then a
+tx-only transfer), 4 (tx-only transfer), 5 (same without completion
+events); marblegpii (default 1, first free in gpii-mask 0x7e),
+marblesmrmask / marbleextrasid (extra apps SMMU streams), marblequpbcm
+(RPMh BCM QUP0 vote, default 1). IOVA moved into the DT pool
+0x100000; RPMh requests go through one tcs_send().
+
+--- a/bsd/dev/marble_touch.c	2026-11-22 16:07:05
++++ b/bsd/dev/marble_touch.c	2026-11-22 16:07:05
+@@ -107,15 +107,10 @@
+ 	return -1;
+ }
+ 
+-/* One ACTIVE (AMC) request: voltage, mode HPM (7), enable. Mirrors ios-sweet sweet_rpmh.c. */
++/* One ACTIVE (AMC) request of n commands (address, data), waiting for completion. Mirrors ios-sweet sweet_rpmh.c. */
+ static int
+-vreg_on(const char *res, uint32_t mv)
++tcs_send(const char *what, const uint32_t *addr, const uint32_t *val, int n)
+ {
+-	uint32_t a = cmddb_addr(res);
+-	if (!a || (a >> 16) != 4) {
+-		printf("MARBLE TOUCH: %s: no VRM entry in cmd-db (%#x)\n", res, a);
+-		return -1;
+-	}
+ 	int t = -1;
+ 	for (uint32_t i = 0; i < ACTIVE_TCS && t < 0; i++) {
+ 		uint32_t b = i * TCS_STRIDE;
+@@ -124,28 +119,27 @@
+ 		}
+ 	}
+ 	if (t < 0) {
+-		printf("MARBLE TOUCH: %s: no free ACTIVE TCS\n", res);
++		printf("MARBLE TOUCH: %s: no free ACTIVE TCS\n", what);
+ 		return -1;
+ 	}
+-	uint32_t b = (uint32_t)t * TCS_STRIDE, bit = 1u << t, irq_en = mrd(tcs, 0x00);
++	uint32_t b = (uint32_t)t * TCS_STRIDE, bit = 1u << t, irq_en = mrd(tcs, 0x00), mask = (1u << n) - 1;
+ 	mwr(tcs, 0x00, irq_en & ~bit);
+-	const uint32_t off[3] = { 0, 8, 4 }, val[3] = { mv, 7, 1 };
+-	for (int c = 0; c < 3; c++) {
++	for (int c = 0; c < n; c++) {
+ 		uint32_t cb = b + (uint32_t)c * r_cmdstride;
+ 		mwr(tcs, cb + r_msgid, 8u | (1u << 8) | (1u << 16));     /* len 8, response, write */
+-		mwr(tcs, cb + r_addr, a + off[c]);
++		mwr(tcs, cb + r_addr, addr[c]);
+ 		mwr(tcs, cb + r_data, val[c]);
+ 	}
+-	mwr(tcs, b + r_wait, 7);
+-	mwr(tcs, b + r_en, 7);
++	mwr(tcs, b + r_wait, mask);
++	mwr(tcs, b + r_en, mask);
+ 	mwr(tcs, b + r_ctrl, 0);
+ 	mwr(tcs, b + r_ctrl, 1u << 16);                 /* AMC mode */
+ 	mwr(tcs, b + r_ctrl, (1u << 16) | (1u << 24));  /* trigger */
+ 	int done = 0;
+-	uint32_t st[3] = { 0 };
++	uint32_t st[4] = { 0 };
+ 	for (int us = 0; us < 100000 && !done; us++) {
+ 		done = mrd(tcs, b + r_stat) != 0;
+-		for (int c = 0; c < 3; c++) {
++		for (int c = 0; c < n; c++) {
+ 			st[c] = mrd(tcs, b + (uint32_t)c * r_cmdstride + r_cstat);
+ 			done &= (st[c] & ((1u << 8) | (1u << 16))) == ((1u << 8) | (1u << 16));
+ 		}
+@@ -153,7 +147,7 @@
+ 			delay(1);
+ 		}
+ 	}
+-	printf("MARBLE TOUCH: %s @%#x %u mV: TCS%d %s, cmd status %#x %#x %#x\n", res, a, mv, t,
++	printf("MARBLE TOUCH: %s @%#x: TCS%d %s, cmd status %#x %#x %#x\n", what, addr[0], t,
+ 	    done ? "done" : "TIMEOUT", st[0], st[1], st[2]);
+ 	if (!done) {
+ 		return -1;
+@@ -165,6 +159,37 @@
+ 	mwr(tcs, 0x08, bit);
+ 	mwr(tcs, 0x00, irq_en);
+ 	return rsc_wait(b + r_en, 0);
++}
++
++/* VRM regulator: voltage, mode HPM (7), enable */
++static int
++vreg_on(const char *res, uint32_t mv)
++{
++	uint32_t a = cmddb_addr(res);
++	if (!a || (a >> 16) != 4) {
++		printf("MARBLE TOUCH: %s: no VRM entry in cmd-db (%#x)\n", res, a);
++		return -1;
++	}
++	const uint32_t addr[3] = { a, a + 8, a + 4 }, val[3] = { mv, 7, 1 };
++	return tcs_send(res, addr, val, 3);
++}
++
++/*
++ * BCM vote (icc-rpmh bcm-voter format): commit, valid, vote_x (avg) in
++ * bits 27:14, vote_y (peak) in 13:0. On SM8450-class SoCs the QUP core
++ * clock comes from BCM QUP0 (interconnect "qup-core", clk_virt), not from a
++ * GCC branch: Linux geni votes it before any transfer.
++ */
++static int
++bcm_vote(const char *name, uint32_t x, uint32_t y)
++{
++	uint32_t a = cmddb_addr(name);
++	if (!a || (a >> 16) != 5) {
++		printf("MARBLE TOUCH: %s: no BCM entry in cmd-db (%#x)\n", name, a);
++		return -1;
++	}
++	const uint32_t addr[1] = { a }, val[1] = { (1u << 30) | (1u << 29) | (x & 0x3fff) << 14 | (y & 0x3fff) };
++	return tcs_send(name, addr, val, 1);
+ }
+ 
+ static int
+@@ -192,6 +217,12 @@
+ 		return -1;
+ 	}
+ 	msleep_(15);
++	uint32_t qv = 1;
++	PE_parse_boot_argn("marblequpbcm", &qv, sizeof(qv));
++	if (qv) {
++		TMARK("vote bcm QUP0 (%u)\n", qv);
++		bcm_vote("QUP0", qv, qv);
++	}
+ 	return 0;
+ }
+ 
+@@ -305,18 +336,24 @@
+ 	 * not accessible from HLOS (touch-5: data abort). SPI then needs the QUP
+ 	 * GPI DMA engine (gpi_dma0 0x900000, apps SMMU stream 0x5b6): not yet.
+ 	 */
+-	if (mrd(se, 0x64) & 1) {
+-		printf("MARBLE TOUCH: SE4 FIFO interface disabled by firmware (GSI only): using GPI DMA\n");
+-		use_gsi = 1;
+-		return 0;
+-	}
+-	/* geni_se_init / io_init / select_fifo_mode */
++	/* RCG DFS state: a GSI CONFIG0 names a DFS level (clk_src), not a mux input */
++	printf("MARBLE TOUCH: s4 rcg dfsr %#x perf0..3 %#x %#x %#x %#x, se clk_sel %#x m_clk_cfg %#x cgc %#x dma_gen %#x out %#x\n",
++	    mrd(gcc, GCC_S4_RCG + 0x14), mrd(gcc, GCC_S4_RCG + 0x1c), mrd(gcc, GCC_S4_RCG + 0x20),
++	    mrd(gcc, GCC_S4_RCG + 0x24), mrd(gcc, GCC_S4_RCG + 0x28), mrd(se, SE_GENI_CLK_SEL),
++	    mrd(se, GENI_SER_M_CLK_CFG), mrd(se, SE_GENI_CGC_CTRL), mrd(se, SE_DMA_GENERAL_CFG), mrd(se, GENI_OUTPUT_CTRL));
++	/* geni_se_init / io_init: Linux spi_geni_init runs it in GSI mode too */
+ 	mwr(se, SE_GENI_M_IRQ_CLEAR, 0xffffffff);
+ 	mwr(se, SE_GENI_S_IRQ_CLEAR, 0xffffffff);
+ 	mwr(se, SE_GENI_CGC_CTRL, mrd(se, SE_GENI_CGC_CTRL) | 0x7f);
+ 	mwr(se, SE_DMA_GENERAL_CFG, mrd(se, SE_DMA_GENERAL_CFG) | 0xf);
+ 	mwr(se, GENI_OUTPUT_CTRL, 0x7f);
+ 	mwr(se, GENI_FORCE_DEFAULT_REG, 1);
++	if (mrd(se, 0x64) & 1) {
++		mwr(se, SE_SPI_TRANS_CFG, mrd(se, SE_SPI_TRANS_CFG) & ~1u);    /* no CS_TOGGLE */
++		printf("MARBLE TOUCH: SE4 FIFO interface disabled by firmware (GSI only): using GPI DMA\n");
++		use_gsi = 1;
++		return 0;
++	}
+ 	mwr(se, SE_IRQ_EN, mrd(se, SE_IRQ_EN) | 0xf);
+ 	mwr(se, SE_GENI_DMA_MODE_EN, mrd(se, SE_GENI_DMA_MODE_EN) & ~1u);
+ 	mwr(se, SE_GSI_EVENT_EN, 0);
+@@ -437,7 +474,7 @@
+ #define GPI_PA          0x00900000u
+ #define GPI_SIZE        0x60000u
+ #define GPI_EE_OFF      0x10000u
+-#define GPII            2u
++static uint32_t GPII = 1u;              /* Linux gpi: first free in gpii-mask 0x7e; boot-arg marblegpii */
+ #define GPI_SEID        4u
+ #define GPI_PROTO_SPI   1u
+ #define RING_EL         16u
+@@ -453,9 +490,10 @@
+ #define GB_L3           0xa000u
+ #define GB_MAPPED       0x8000u         /* rings + buffers, mapped at GB_IOVA */
+ #define GB_SIZE         0x10000u
+-#define GB_IOVA         0x01000000u
++#define GB_IOVA         0x00100000u     /* DT qcom,iommu-dma-addr-pool <0x100000 0x100000> */
+ 
+-static vm_offset_t gpi, gb, apps_cb;
++static vm_offset_t gpi, gb, apps_cb, apps_gr1;
++static uint32_t apps_cbn;
+ static uint64_t gb_pa, gb_dev;          /* physical; address the GPI uses (IOVA) */
+ static uint32_t tx_wp, rx_wp, ev_rp;    /* element indices */
+ 
+@@ -530,12 +568,38 @@
+ 	}
+ 	mwr(cb, 0x00, (1u << 6) | (1u << 5) | (1u << 2) | (1u << 1) | 1u);
+ 	mwr(sm, 0xc00 + 4 * (uint32_t)freei, (uint32_t)cbn);                  /* S2CR: translate */
+-	mwr(sm, 0x800 + 4 * (uint32_t)freei, (1u << 31) | sid);
++	/*
++	 * marblesmrmask: catch neighbouring streams too (e.g. 0x5a0/0x1f covers
++	 * the QUP0 wrapper 0x5a3 and GPI 0x5b6), so a stray stream faults in our
++	 * context (CBFRSYNRA names it) instead of the unmatched-stream path.
++	 */
++	uint32_t smask = 0;
++	PE_parse_boot_argn("marblesmrmask", &smask, sizeof(smask));
++	uint32_t sid_m = smask ? (sid & ~smask) : sid;
++	mwr(sm, 0x800 + 4 * (uint32_t)freei, (1u << 31) | (smask & 0x7fff) << 16 | sid_m);
++	/* marbleextrasid: one more exact stream into the same context (QUP0 wrapper 0x5a3) */
++	uint32_t xsid = 0;
++	if (PE_parse_boot_argn("marbleextrasid", &xsid, sizeof(xsid)) && xsid) {
++		int x2 = -1;
++		for (int i = freei - 1; i >= 0 && x2 < 0; i--) {
++			if (!(mrd(sm, 0x800 + 4 * (uint32_t)i) & (1u << 31))) {
++				x2 = i;
++			}
++		}
++		if (x2 >= 0) {
++			mwr(sm, 0xc00 + 4 * (uint32_t)x2, (uint32_t)cbn);
++			mwr(sm, 0x800 + 4 * (uint32_t)x2, (1u << 31) | (xsid & 0x7fff));
++			printf("MARBLE TOUCH: apps smmu: extra stream %#x -> smr %d (%#x, s2cr %#x)\n", xsid, x2,
++			    mrd(sm, 0x800 + 4 * (uint32_t)x2), mrd(sm, 0xc00 + 4 * (uint32_t)x2));
++		}
++	}
+ 	gb_dev = GB_IOVA;
+ 	printf("MARBLE TOUCH: apps smmu: stream %#x -> smr %d (%#x, s2cr %#x) -> cb %d: cbar %#x sctlr %#x tcr %#x ttbr0 %#llx\n",
+ 	    sid, freei, mrd(sm, 0x800 + 4 * (uint32_t)freei), mrd(sm, 0xc00 + 4 * (uint32_t)freei), cbn,
+ 	    mrd(gr1, 4 * (uint32_t)cbn), mrd(cb, 0), mrd(cb, 0x30), *(volatile uint64_t *)(cb + 0x20));
+ 	apps_cb = cb;
++	apps_gr1 = gr1;
++	apps_cbn = (uint32_t)cbn;
+ 	return ((mrd(sm, 0xc00 + 4 * (uint32_t)freei) >> 16) & 3) == 0 ? 0 : -1;
+ }
+ 
+@@ -572,6 +636,10 @@
+ 		return -1;
+ 	}
+ 	gb_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)gb));
++	PE_parse_boot_argn("marblegpii", &GPII, sizeof(GPII));
++	if (GPII < 1 || GPII > 6) {
++		GPII = 1;
++	}
+ 	if (apps_smmu_ctx(GPI_SID)) {
+ 		printf("MARBLE TOUCH: apps smmu context not accepted, stopping before any DMA\n");
+ 		return -1;
+@@ -659,6 +727,79 @@
+ {
+ 	uint64_t rp = mrd(gpi, ctx + 0x10) | (uint64_t)mrd(gpi, ctx + 0x14) << 32;
+ 	return (uint32_t)((rp - (gb_dev + ring_off)) / RING_EL);
++}
++
++/*
++ * marbletouchgsi=2: bisect the SoC reset. One NOOP TRE (IEOT) on the TX
++ * ring: the GPI fetches it through the apps SMMU and writes an event, but
++ * nothing reaches SE4. A reset here is the GPI's memory path (SMMU, NoC),
++ * not the SPI programming.
++ */
++static int
++gpi_nop_test(void)
++{
++	tre_put(GB_TX, &tx_wp, 0, 0, 0, 1u << 9 /* IEOT, type 0 NOOP */);
++	CleanPoC_DcacheRegion(gb + GB_TX, 0x1000);
++	FlushPoC_DcacheRegion(gb + GB_EV, 0x1000);
++	TMARK("nop: ring tx doorbell (tx rp %u)\n", ring_idx(CH_CTX(0), GB_TX));
++	mwr(gpi, CH_DB(0), (uint32_t)(gb_dev + GB_TX + tx_wp * RING_EL));
++	TMARK("nop: doorbell written\n");
++	int ok = 0;
++	for (int i = 0; i < 50000 && !ok; i++) {
++		ok = ring_idx(CH_CTX(0), GB_TX) == tx_wp;
++		if (!ok) {
++			delay(2);
++		}
++	}
++	FlushPoC_DcacheRegion(gb + GB_EV, 0x1000);
++	const volatile uint32_t *e = (const volatile uint32_t *)(gb + GB_EV);
++	uint32_t evp = (uint32_t)((mrd(gpi, EV_CTX + 0x10) | (uint64_t)mrd(gpi, EV_CTX + 0x14) << 32) - (gb_dev + GB_EV)) / RING_EL;
++	printf("MARBLE TOUCH: nop %s: tx rp %u/%u, ev rp %u, ev[0] %08x %08x %08x %08x, ch0 %#x err %#x glob %#x, smmu fsr %#x\n",
++	    ok ? "CONSUMED - GPI DMA WORKS" : "not consumed", ring_idx(CH_CTX(0), GB_TX), tx_wp, evp, e[0], e[1], e[2], e[3],
++	    mrd(gpi, CH_CTX(0)), mrd(gpi, GPII_CTX(0x23200u)), mrd(gpi, GPII_CTX(0x23100u)), mrd(apps_cb, 0x58));
++	return ok ? 0 : -1;
++}
++
++static int spi_gsi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len);
++static uint32_t gsi_ieot = 1u << 9;     /* marbletouchgsi=5: no completion events (no GPI writes) */
++
++/*
++ * marbletouchgsi=3: walk up to a full transfer one TRE kind at a time,
++ * each behind a log mark, to see which one resets the SoC:
++ *   A CONFIG0 alone (IEOT), B GO tx-only + tx DMA (4 bytes, Goodix read
++ *   header, no data clocked back), then the normal path (duplex reads).
++ */
++static int
++gpi_stage_test(int skip_a)
++{
++	if (skip_a) {
++		goto stage_b;
++	}
++	TMARK("stage A: CONFIG0 alone\n");
++	tre_put(GB_TX, &tx_wp, 4u | (1u << 24) | (1u << 25), 0, SCLK_DIV, 0x22u << 16 | (1u << 9));
++	CleanPoC_DcacheRegion(gb + GB_TX, 0x1000);
++	mwr(gpi, CH_DB(0), (uint32_t)(gb_dev + GB_TX + tx_wp * RING_EL));
++	int ok = 0;
++	for (int i = 0; i < 50000 && !ok; i++) {
++		ok = ring_idx(CH_CTX(0), GB_TX) == tx_wp;
++		if (!ok) {
++			delay(2);
++		}
++	}
++	FlushPoC_DcacheRegion(gb + GB_EV, 0x1000);
++	const volatile uint32_t *e = (const volatile uint32_t *)(gb + GB_EV);
++	printf("MARBLE TOUCH: stage A %s: tx rp %u/%u, ev[0] %08x %08x %08x %08x, ch0 %#x err %#x glob %#x geni status %#x\n",
++	    ok ? "consumed" : "NOT consumed", ring_idx(CH_CTX(0), GB_TX), tx_wp, e[0], e[1], e[2], e[3],
++	    mrd(gpi, CH_CTX(0)), mrd(gpi, GPII_CTX(0x23200u)), mrd(gpi, GPII_CTX(0x23100u)), mrd(se, 0x40));
++	if (!ok) {
++		return -1;
++	}
++stage_b:
++	TMARK("stage B: CONFIG0 + GO tx-only + 4-byte tx DMA\n");
++	static const uint8_t hdr[4] = { 0xf1, 0x00, 0x01, 0x00 };
++	int r = spi_gsi_xfer(hdr, NULL, 4);
++	printf("MARBLE TOUCH: stage B %s\n", r ? "FAILED" : "done");
++	return r;
+ }
+ 
+ /* SPI over GSI: TX ring CONFIG0 + GO + DMA, RX ring DMA; wait for both channels to consume them. */
+@@ -680,7 +821,7 @@
+ 	/* GO: cmd duplex (3) or tx (1), cs 0, rx_len */
+ 	tre_put(GB_TX, &tx_wp, rx ? 3u : 1u, 0, rx ? len : 0, 0x20u << 16 | 1u /* chain */ | (rx ? 1u << 11 : 0));
+ 	tre_put(GB_TX, &tx_wp, (uint32_t)(gb_dev + GB_TXBUF), (uint32_t)((gb_dev + GB_TXBUF) >> 32), len,
+-	    0x10u << 16 | (1u << 9));
++	    0x10u << 16 | gsi_ieot);
+ 	CleanPoC_DcacheRegion(gb + GB_TX, 0x2000);
+ 	static int first = 1;
+ 	if (first) {
+@@ -716,8 +857,8 @@
+ 		printf("MARBLE TOUCH: gsi xfer timeout len %u: tx rp %u/%u rx rp %u/%u, ch0 %#x ch1 %#x ev rp %u, err %#x glob %#x geni %#x\n",
+ 		    len, ring_idx(CH_CTX(0), GB_TX), tx_wp, ring_idx(CH_CTX(1), GB_RX), rx_wp, mrd(gpi, CH_CTX(0)),
+ 		    mrd(gpi, CH_CTX(1)), evp, mrd(gpi, GPII_CTX(0x23200u)), mrd(gpi, GPII_CTX(0x23100u)), mrd(se, 0x40));
+-		printf("MARBLE TOUCH: apps smmu cb fsr %#x far %#llx fsynr0 %#x\n", mrd(apps_cb, 0x58),
+-		    *(volatile uint64_t *)(apps_cb + 0x60), mrd(apps_cb, 0x68));
++		printf("MARBLE TOUCH: apps smmu cb fsr %#x far %#llx fsynr0 %#x cbfrsynra %#x\n", mrd(apps_cb, 0x58),
++		    *(volatile uint64_t *)(apps_cb + 0x60), mrd(apps_cb, 0x68), mrd(apps_gr1, 0x400 + 4 * apps_cbn));
+ 		return -1;
+ 	}
+ 	if (rx) {
+@@ -871,6 +1012,18 @@
+ 			printf("MARBLE TOUCH: GPI not usable, stopping\n");
+ 			return;
+ 		}
++		if (gsi_ok == 5) {
++			gsi_ieot = 0;
++		}
++		if ((gsi_ok >= 3 && gsi_ok <= 5) && gpi_stage_test(gsi_ok >= 4)) {
++			printf("MARBLE TOUCH: stage test failed, stopping\n");
++			return;
++		}
++		if (gsi_ok == 2) {
++			gpi_nop_test();
++			printf("MARBLE TOUCH: nop test only (marbletouchgsi=2), stopping\n");
++			return;
++		}
+ 	}
+ 	msleep_(10);
+ 	gpio_out(GP_RST, 1);

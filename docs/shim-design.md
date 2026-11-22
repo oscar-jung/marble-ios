@@ -668,3 +668,24 @@ ios-sweet 패치를 적용한 트리(`xnu-8796.141.3` + 0001–0081 + 1000)를 �
 - 후보: 우리 CB의 VMID(75)/CBAR 형태가 Gunyah의 HLOS stage-2와 맞지 않음, 또는 이 스트림/메모리에 대한 Gunyah 정책(Android는 커널 arm-smmu가 같은 레지스터를 쓰는데 동작함 → Android의 실제 CB 설정과 비교 필요: Android에서 SMMU 레지스터 덤프는 루트가 필요)
 - 기본 부팅은 안전하게: GPI 경로는 `marbletouchgsi=1`일 때만, 아니면 SE4 단계에서 멈춤. 버튼은 그대로 동작 (ui-2)
 
+
+### 2026-11-22 — 터치 3단계: GPI 리셋 이분 탐색 (`build-local/logs/gpi-5..13.log`, 패치 1021)
+
+- vendor DT 확인: `gpi_dma0` `qcom,gpii-mask = <0x7e>` (HLOS gpii 1–6), `qcom,iommu-dma-addr-pool = <0x100000 0x100000>`, `dma-coherent`. SE4 SPI는 `dmas = <gpi 0/1, SE 4, SPI, 64 TRE, 2>`. QUP0 wrapper는 별도 스트림 `0x5a3`
+- 단계별 결과 (모두 apps SMMU CB 74, 스트림 0x5b6):
+
+  | 시험 (boot-arg) | 결과 |
+  |---|---|
+  | NOOP TRE 하나 (`marbletouchgsi=2`) | **리셋 없음**. 채널이 ERROR 상태로 감, 에러 로그 `0x08006010`. GPI가 SMMU 너머의 TRE를 읽고 판정함 |
+  | CONFIG0만 (`=3`) | 리셋 없음, 소비 안 됨 (GO를 기다리는 것으로 보임), 에러 없음 |
+  | CONFIG0 + GO(tx) + 4바이트 tx DMA (`=4`) | TX 도어벨 직후 **SoC 리셋** |
+  | 같은 것, 완료 이벤트 없이 (`=5`, GPI 메모리 쓰기 없음) | 리셋 |
+  | + RPMh BCM `QUP0` 투표 (TCS 완료 확인) | 리셋 |
+  | gpii 1 (Android가 쓸 첫 gpii) | 리셋 |
+  | SMR에 마스크 (0x5a0/0x1f) 또는 `0x5a3` 추가 SMR | SMR 읽기에서 외부 abort: 하이퍼바이저가 SID 소유권을 검사하는 것으로 보임 (0x5b6 단독만 허용) |
+
+- 정리:
+  - TRE fetch(읽기)와 SMMU 컨텍스트는 동작하는 것으로 보임
+  - 리셋은 **GO로 SE4가 실제 전송을 시작할 때** 일어남. SE4 클록은 DFS 레벨 0 = XO 19.2 MHz, `geni_se_init` 레지스터는 부트로더가 이미 설정해 둠
+  - 남은 후보: 그 시점의 데이터 DMA 경로 (QUP→DDR ICC 투표 `qup-ddr`/`snoc-llcc`), SE↔GPI 바인딩/보안 설정(TZ), 하이퍼바이저 정책
+- 다음: Android가 터치를 쓰는 상태의 GPI/SE4/apps SMMU 레지스터를 봐야 함 (루트 필요). 기본 UI 이미지는 그대로 (터치는 SE4에서 멈춤, `marbletouchgsi` 없으면 GPI 경로 안 탐)
