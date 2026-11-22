@@ -238,3 +238,32 @@ G0 ─┬─ G1 (커널 Adreno) ── G2 (user client + Mesa) ──┐
 - 로그: SpringBoard/backboardd 크래시 없음, SpringBoard IOSurface 6개, `SWEET FB: display on → off → on` (backboardd RequestPowerChange), 1125x2436 논리 화면을 1080x2400 패널에 가운데 크롭, 10 Hz 갱신
 - G0(소프트웨어 화면 기준선) 완료. 터치/버튼은 아직 꺼져 있음 (marble용 GT9916S SPI 터치·PMIC 키 드라이버 필요)
 
+
+### 2026-11-22 — G4 1단계: CA 셰이더를 Adreno 725 기계어로 컴파일 ✅ (`build-local/g4/`)
+
+- **AIR 읽기**: Homebrew/Ubuntu LLVM(23/18)의 `llvm-dis`가 iOS 16.7 AIR(`air64-apple-ios16.7.0`, metalfe-31001)를 그대로 읽음 → 후보 B(AIR → NIR 직접) 채택, SPIR-V 경유 안 함
+- **pipelinelib 형식** (`tools/pipelinelib.py`):
+  - `functions` = 함수당 metallib(MTLB) 451개; 표는 해시순, 항목 오프셋은 표 끝 기준
+  - `pipelines.desc` 섹션 1 = 함수 이름 → 번호 (번호 = `functions` 안 **파일 순서**, 451/451 vert/frag 종류 일치로 확인)
+  - 섹션 3 = 파이프라인 이름 → 번호; 섹션 7 = 파이프라인 레코드 (`com.apple.coreanimation.draw.<이름>` + vert/frag 함수 이름)
+  - 레코드가 `default.metallib` 함수(예: `downsample_4_frag_lph`)를 이름으로 가리키기도 함 → 그 경우 `../default.metallib`(함수 141개)에서 찾음
+  - CA가 요구한 21개 파이프라인 = 셰이더 16개 (`A2Xghfc` 계열 7개는 모두 같은 uber 셰이더 쌍 `VfxXgh` + `A2Xghfc`, 픽셀 형식만 다름)
+- **컴파일러 `tools/air2ir3`** (Mesa ir3 위, 컨테이너 `marble-mesa`에서 `tools/air2ir3/build.sh`로 빌드):
+  - LLVM 쪽: 내부 함수 alwaysinline → `always-inline, sroa, early-cse, instcombine, simplifycfg`
+  - LLVM 블록마다 NIR 블록 하나 (unstructured, phi는 지역 변수) → `nir_lower_goto_ifs` → gallium freedreno와 같은 NIR 단계 (`ir3_nir_lower_io` → `ir3_finalize_nir` → variant)
+  - AIR 인트린식: sample_texture_2d/3d(f16 결과 그대로 `sam (f16)`), convert, fmax/fmin/clamp/saturate/mix/dot/pow/exp/log/atan2/dfdx/dfdy/fwidth/fract/floor/sign/any/unpack, int min/max, get_width/height
+  - 자원 배치:
+    - Metal constant 버퍼 n → UBO n+1 (ir3가 상수 파일로 올림)
+    - device 버퍼 n → 전역 주소, 주소는 UBO0[n]
+    - 모듈 상수 → UBO15
+    - 텍스처/샘플러 n → n; constexpr 샘플러 → 16+k (상태 값을 `.txt`에 기록)
+    - **framebuffer fetch** (`[[color(n)]]` 입력, uber 셰이더가 사용) → ir3 bindless fb-read (gallium과 같은 set 4, slot 55+n)
+  - varying은 이름(`generated(…)`)으로 VS 출력 ↔ FS 입력 연결 → `VAR0+i`, 목록은 `varyings.txt`
+- **결과**:
+  - CA 파이프라인 **21/21 컴파일**. 예: `Tds4` FS = `sam (f16)` 4회 + `mad.f16` 42명령, VS = 19명령
+  - uber FS는 17,631명령 (152 KB), constlen 400 (config 버퍼로 분기하는 큰 셰이더)
+  - `pipelines.desc` 전체 1,079개 파이프라인의 고유 셰이더 쌍 469개 중 **468개 컴파일**. 남은 1개 `inplace_copy_lph`는 `write_texture_2d`(이미지 저장) 사용
+- **아직 확인 안 된 것**:
+  - GPU에서 실행해 본 적 없음 → 정확성은 G5(런타임)에서 검증
+  - `sample_texture_*`의 bool·float 인자 의미는 CA 사용형(offset 0, lod 모드 0/1)만 처리하고, 나머지는 실패시킴
+  - 출력은 32비트로 넓혀 씀 (mediump 출력은 나중에)
