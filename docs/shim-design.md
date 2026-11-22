@@ -639,3 +639,12 @@ ios-sweet 패치를 적용한 트리(`xnu-8796.141.3` + 0001–0081 + 1000)를 �
 - 결과: `arb=0x70000000 apids=768 pon-apid=407 gpio-apid=434`, GPIO6 입력·enable 확인. 사용자가 세 키를 누름 → `key=0/1/2 down/up` → `SWEET HID: key 0x30 / 0xe9 / 0xea` (전원 / 볼륨 업 / 볼륨 다운) → backboardd 클라이언트 1개로 전달, 전원 키로 화면 켜짐
 - 이미지: `make -C shim xnu-ui XNU_CMDLINE="… sweettouch=0 …"` (sweetkeys 기본값 1)
 
+### 2026-11-22 — 터치 계획 (GT9916S, SPI) — 조사 완료, 구현 전
+
+- marble DTBO (`goodix,9916r-spi`, `m16t-touch@0`): **QUP SE4 SPI** (`spi@990000`, QUPv3_0 래퍼 `0x9c0000`, SPI 인터럽트 0x25d), 15 MHz, 핀 gpio16/17/18 (`qup4`) + CS gpio19 (`qup4`), **IRQ gpio21** (falling), **reset gpio20**, 전원 **iovdd = L2C** (1.8 V), **avdd = L9C** (3.3 V 근처), 패널 1080×2400, `goodix_firmware_TM.bin` / `goodix_cfg_group_TM.bin` (Android가 부팅 때 갱신 여부 판단; IC 플래시에 펌웨어가 이미 있을 가능성 높음)
+- ios-sweet `sweet_touch.c`는 GENI **I2C** + GT9896 → 그대로 못 씀. 필요한 것 4가지:
+  1. **전원**: RPMh로 L2C/L9C 켜기 — ios-sweet `sweet_rpmh.c`(apps RSC, cmd-db 조회, `sweet_rpmh_vreg_enable`)를 marble로 (apps RSC `0x17a00000`, cmd-db `0x80860000`은 GPU 작업에서 이미 파싱 중: `ldoc2`, `ldoc9`)
+  2. **QUP SE4**: GCC SE4/래퍼 클럭 + TLMM 핀먹스(gpio16–19 `qup4`, 20 출력, 21 입력). SE 펌웨어(GENI FW)가 이미 SPI로 올라와 있는지 `GENI_FW_REVISION`으로 확인 (클럭 켠 뒤에만 접근)
+  3. **GENI SPI 드라이버** (폴링, FIFO 모드): Linux `spi-geni-qcom.c` 참고
+  4. **Goodix BRL 프로토콜**: reset 시퀀스, 이벤트 레지스터 읽기(좌표/손가락 수), 인터럽트(gpio21) 대신 폴링부터 → `sweet_hid_touch()`로 전달 (SweetHIDTouch는 이미 backboardd에 열려 있음)
+
