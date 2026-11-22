@@ -2,13 +2,23 @@
  * MarbleMetal probe bundle (docs/gpu-plan.md G3).
  *
  * Metal loads /System/Library/Extensions/<MetalPluginName>.bundle for the
- * IOAcceleratorES service (xnu/marble-patches: MarbleAccelerator, boot-arg
- * marblemetal=1) and sends its principal class initWithAcceleratorPort:.
- * This class (a _MTLDevice, which Metal requires) answers every message it
- * does not inherit: unknown selectors are added on first
- * use with a stub that logs the selector and returns 0/nil, so the log
- * (stderr, which the SWEET kernel tees to the console) shows what Metal and
- * CoreAnimation ask a device for, in order.
+ * IOAcceleratorES service (xnu/marble-patches/1016: MarbleAccelerator,
+ * boot-arg marblemetal=1). Its getMetalPluginClassForService keeps the class
+ * only if it is a _MTLDevice subclass; MTLAddDevice then asserts that the
+ * device conforms to MTLDevice and MTLDeviceSPI (metal-1..4).
+ *
+ * The device and every object it hands out answer every message they do not
+ * implement: on first use of a selector the class looks its type up in the
+ * Metal protocols it conforms to (_protocol_getMethodTypeEncoding, extended
+ * types) and adds a typed stub that logs the call and returns
+ *   - id<MTLxxx>: a new probe object conforming to MTLxxx (so call chains
+ *     like newCommandQueue -> commandBuffer -> ... continue)
+ *   - NSString: a fixed string; other objects: nil
+ *   - integers: a plausible size/limit picked from the selector name
+ *   - BOOL: NO except a few (hasUnifiedMemory ...)
+ *   - structs: every 64-bit field set to the same plausible value
+ * Logs go to stderr, which the SWEET kernel tees to the console:
+ *   MMTL <pid> <process>: <class> <+/-selector> <types> -> <value>
  */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
@@ -19,10 +29,13 @@
 #include <stdlib.h>
 #include <mach/mach.h>
 
+extern const char *_protocol_getMethodTypeEncoding(Protocol *proto, SEL sel, BOOL isRequiredMethod,
+    BOOL isInstanceMethod);
+
 static void
 lg(const char *fmt, ...)
 {
-	char b[512];
+	char b[700];
 	va_list ap;
 	va_start(ap, fmt);
 	int n = snprintf(b, sizeof(b), "MMTL %d %s: ", getpid(), getprogname());
@@ -35,18 +48,336 @@ lg(const char *fmt, ...)
 	write(2, b, (size_t)n);
 }
 
-static id
-stub(id self, SEL cmd, ...)
+/* ---- what to return ---- */
+
+static int
+has(const char *s, const char *w)
 {
-	lg("call %c%s", object_isClass(self) ? '+' : '-', sel_getName(cmd));
+	return strstr(s, w) != NULL;
+}
+
+static uint64_t
+int_for(const char *sel)
+{
+	if (has(sel, "registryID")) return 0x100000127ULL;
+	if (has(sel, "recommendedMaxWorkingSetSize")) return 3ULL << 30;
+	if (has(sel, "ThreadgroupMemoryLength")) return 32768;
+	if (has(sel, "maxThreadsPerThreadgroup")) return 1024;
+	if (has(sel, "BufferLength") || has(sel, "maxBuffer")) return 1ULL << 30;
+	if (has(sel, "TextureWidth") || has(sel, "TextureHeight") || has(sel, "Texture2D") ||
+	    has(sel, "TextureDimension")) return 16384;
+	if (has(sel, "Alignment") || has(sel, "alignment")) return 256;
+	if (has(sel, "SizeInBytes") || has(sel, "TileSize")) return 16384;
+	if (has(sel, "Count") || has(sel, "count")) return 16;
+	if (has(sel, "Length") || has(sel, "length") || has(sel, "Size") || has(sel, "size")) return 65536;
+	if (has(sel, "max")) return 256;
+	return 0;
+}
+
+static BOOL
+bool_for(const char *sel)
+{
+	return has(sel, "hasUnifiedMemory") || has(sel, "isDepth24Stencil8PixelFormatSupported") ? YES : NO;
+}
+
+static Class probe_class_for(Protocol *p);
+static id the_device;   /* the MarbleMetalDevice instance: probe objects' -device returns it */
+
+static const char *
+skip_qualifiers(const char *t)
+{
+	while (*t && strchr("rnNoORV", *t)) {
+		t++;
+	}
+	return t;
+}
+
+/* "@\"<MTLCommandQueue>\"" -> MTLCommandQueue; "@\"NSString\"" -> NSString (cls) */
+static Protocol *
+object_protocol(const char *t, char *clsname, size_t n)
+{
+	clsname[0] = 0;
+	if (t[0] != '@' || t[1] != '"') {
+		return NULL;
+	}
+	const char *s = t + 2, *e = strchr(s, '"');
+	if (!e) {
+		return NULL;
+	}
+	if (*s == '<') {
+		char pn[128];
+		size_t k = (size_t)(e - s - 2) < sizeof(pn) - 1 ? (size_t)(e - s - 2) : sizeof(pn) - 1;
+		memcpy(pn, s + 1, k);
+		pn[k] = 0;
+		char *gt = strchr(pn, '>');
+		if (gt) {
+			*gt = 0;
+		}
+		Protocol *pr = objc_getProtocol(pn);
+		if (!pr) {
+			lg("protocol %s not registered: returning nil", pn);
+		}
+		return pr;
+	}
+	size_t k = (size_t)(e - s) < n - 1 ? (size_t)(e - s) : n - 1;
+	memcpy(clsname, s, k);
+	clsname[k] = 0;
+	return NULL;
+}
+
+/* ---- typed stubs ---- */
+
+static void
+note(id self, SEL cmd, const char *what)
+{
+	const char *t = (const char *)objc_getAssociatedObject(object_getClass(self), cmd);
+	lg("%s %c%s %s -> %s", class_getName(object_getClass(self)), object_isClass(self) ? '+' : '-',
+	    sel_getName(cmd), t ? t : "?", what);
+}
+
+static void
+stub_void(id self, SEL cmd, ...)
+{
+	note(self, cmd, "void");
+}
+
+static uint64_t
+stub_int(id self, SEL cmd, ...)
+{
+	uint64_t v = int_for(sel_getName(cmd));
+	char b[32];
+	snprintf(b, sizeof(b), "%llu", (unsigned long long)v);
+	note(self, cmd, b);
+	return v;
+}
+
+static BOOL
+stub_bool(id self, SEL cmd, ...)
+{
+	BOOL v = bool_for(sel_getName(cmd));
+	note(self, cmd, v ? "YES" : "NO");
+	return v;
+}
+
+static double
+stub_double(id self, SEL cmd, ...)
+{
+	note(self, cmd, "0.0");
+	return 0.0;
+}
+
+static id
+stub_nil(id self, SEL cmd, ...)
+{
+	note(self, cmd, "nil");
 	return nil;
 }
 
-/*
- * Metal's getMetalPluginClassForService keeps the plugin class only if
- * [cls isSubclassOfClass:[_MTLDevice class]] (metal-1: an NSObject subclass
- * was dropped before initWithAcceleratorPort:). _MTLDevice is private.
- */
+static id
+stub_string(id self, SEL cmd, ...)
+{
+	note(self, cmd, "@\"marble\"");
+	return @"marble";
+}
+
+/* id<MTLxxx>: a new probe object for the protocol recorded with the selector */
+static id
+stub_object(id self, SEL cmd, ...)
+{
+	char key[200];
+	snprintf(key, sizeof(key), "proto:%s", sel_getName(cmd));
+	Protocol *p = (__bridge Protocol *)objc_getAssociatedObject(object_getClass(self), sel_registerName(key));
+	Class c = p ? probe_class_for(p) : Nil;
+	id o;
+	if (p && the_device && !strcmp(protocol_getName(p), "MTLDevice")) {
+		/* -device of a queue/buffer/...: the real device, not another probe (CA checks they match) */
+		note(self, cmd, "the device");
+		return the_device;
+	}
+	o = c ? [[c alloc] init] : nil;
+	char b[200];
+	snprintf(b, sizeof(b), "new %s %p", c ? class_getName(c) : "nil", (__bridge void *)o);
+	note(self, cmd, b);
+	return o;
+}
+
+typedef struct { uint64_t v[2]; } s16;
+typedef struct { uint64_t v[3]; } s24;
+typedef struct { uint64_t v[4]; } s32;
+typedef struct { uint64_t v[6]; } s48;
+typedef struct { uint64_t v[8]; } s64;
+
+#define STRUCT_STUB(T, N) \
+static T \
+stub_##T(id self, SEL cmd, ...) \
+{ \
+	T r; \
+	uint64_t v = int_for(sel_getName(cmd)); \
+	for (int i = 0; i < (N); i++) { \
+		r.v[i] = v; \
+	} \
+	char b[48]; \
+	snprintf(b, sizeof(b), "struct %d x %llu", (N), (unsigned long long)v); \
+	note(self, cmd, b); \
+	return r; \
+}
+STRUCT_STUB(s16, 2)
+STRUCT_STUB(s24, 3)
+STRUCT_STUB(s32, 4)
+STRUCT_STUB(s48, 6)
+STRUCT_STUB(s64, 8)
+
+/* Find sel's types in the class's protocols (instance or class side), pick and add a stub. */
+static BOOL
+resolve(Class cls, SEL sel, BOOL instance)
+{
+	const char *types = NULL;
+	Class look = instance ? cls : (Class)objc_getAssociatedObject(cls, "base");
+	if (!look) {
+		look = cls;
+	}
+	for (Class k = look; k && !types; k = class_getSuperclass(k)) {
+		unsigned int n = 0;
+		Protocol * __unsafe_unretained *pl = class_copyProtocolList(k, &n);
+		for (unsigned int i = 0; i < n && !types; i++) {
+			types = _protocol_getMethodTypeEncoding(pl[i], sel, YES, instance);
+			if (!types) {
+				types = _protocol_getMethodTypeEncoding(pl[i], sel, NO, instance);
+			}
+		}
+		free(pl);
+	}
+	Class target = instance ? cls : object_getClass(cls);
+	const char *t = types ? skip_qualifiers(types) : "?";
+	IMP imp = (IMP)stub_nil;
+	char clsname[128];
+	if (types) {
+		switch (t[0]) {
+		case 'v': imp = (IMP)stub_void; break;
+		case 'c': case 'B': case 'C': imp = (IMP)stub_bool; break;
+		case 'q': case 'Q': case 'i': case 'I': case 'l': case 'L': case 's': case 'S':
+			imp = (IMP)stub_int; break;
+		case 'f': case 'd': imp = (IMP)stub_double; break;
+		case '@': {
+			Protocol *p = object_protocol(t, clsname, sizeof(clsname));
+			if (p) {
+				char key[200];
+				snprintf(key, sizeof(key), "proto:%s", sel_getName(sel));
+				objc_setAssociatedObject(target, sel_registerName(key), (__bridge id)p, OBJC_ASSOCIATION_ASSIGN);
+				imp = (IMP)stub_object;
+			} else if (!strcmp(clsname, "NSString")) {
+				imp = (IMP)stub_string;
+			}
+			break;
+		}
+		case '{': {
+			NSUInteger size = 0, align = 0;
+			@try {
+				NSGetSizeAndAlignment(t, &size, &align);
+			} @catch (id e) {
+				size = 0;
+			}
+			imp = size <= 8 ? (IMP)stub_int : size <= 16 ? (IMP)stub_s16 : size <= 24 ? (IMP)stub_s24 :
+			    size <= 32 ? (IMP)stub_s32 : size <= 48 ? (IMP)stub_s48 : (IMP)stub_s64;
+			break;
+		}
+		default:
+			imp = (IMP)stub_nil;
+		}
+	}
+	/* remember the types for the log line (keyed by selector on the class) */
+	objc_setAssociatedObject(target, sel, (__bridge id)(void *)strdup(types ? types : "?"), OBJC_ASSOCIATION_ASSIGN);
+	lg("%s resolve %c%s %s", class_getName(cls), instance ? '-' : '+', sel_getName(sel), types ? types : "(not in protocols)");
+	class_addMethod(target, sel, imp, types ? types : "@@:");
+	return YES;
+}
+
+/* ---- probe objects: one class per Metal protocol ---- */
+
+@interface MarbleProbe : NSObject
+@end
+
+@implementation MarbleProbe
++ (BOOL)resolveInstanceMethod:(SEL)sel
+{
+	return resolve(self, sel, YES);
+}
++ (BOOL)resolveClassMethod:(SEL)sel
+{
+	return resolve(self, sel, NO);
+}
+- (BOOL)conformsToProtocol:(Protocol *)p
+{
+	BOOL r = [super conformsToProtocol:p];
+	if (!r) {
+		lg("%s -conformsToProtocol:%s -> YES (probe)", class_getName(object_getClass(self)), protocol_getName(p));
+	}
+	return YES;
+}
+- (NSString *)description
+{
+	return [NSString stringWithFormat:@"<%s %p>", class_getName(object_getClass(self)), self];
+}
+@end
+
+static Class
+probe_class_for(Protocol *p)
+{
+	char name[160];
+	snprintf(name, sizeof(name), "MarbleProbe_%s", protocol_getName(p));
+	Class c = objc_getClass(name);
+	if (c) {
+		return c;
+	}
+	c = objc_allocateClassPair([MarbleProbe class], name, 0);
+	if (!c) {
+		return objc_getClass(name);
+	}
+	class_addProtocol(c, p);
+	objc_registerClassPair(c);
+	lg("probe class %s", name);
+	return c;
+}
+
+
+static id
+probe_new(const char *proto)
+{
+	Protocol *p = objc_getProtocol(proto);
+	Class c = p ? probe_class_for(p) : Nil;
+	return c ? [[c alloc] init] : nil;
+}
+
+/* Pipeline/function lookups by name: log the name (G4 needs the list) */
+@interface MarbleProbe (Names)
+@end
+
+@implementation MarbleProbe (Names)
+- (id)newRenderPipelineStateWithName:(NSString *)name options:(unsigned long)o reflection:(id *)r error:(NSError **)e
+{
+	lg("%s -newRenderPipelineStateWithName:%s options:%lu", class_getName(object_getClass(self)), name.UTF8String, o);
+	return probe_new("MTLRenderPipelineState");
+}
+- (id)newComputePipelineStateWithName:(NSString *)name options:(unsigned long)o reflection:(id *)r error:(NSError **)e
+{
+	lg("%s -newComputePipelineStateWithName:%s", class_getName(object_getClass(self)), name.UTF8String);
+	return probe_new("MTLComputePipelineState");
+}
+- (id)newFunctionWithName:(NSString *)name
+{
+	lg("%s -newFunctionWithName:%s", class_getName(object_getClass(self)), name.UTF8String);
+	return probe_new("MTLFunction");
+}
+- (NSArray *)functionNames
+{
+	lg("%s -functionNames", class_getName(object_getClass(self)));
+	return @[];
+}
+@end
+
+/* ---- the device ---- */
+
+/* Metal's plugin class must be a _MTLDevice subclass (getMetalPluginClassForService). */
 @interface _MTLDevice : NSObject
 @end
 
@@ -59,11 +390,7 @@ stub(id self, SEL cmd, ...)
 
 + (void)load
 {
-	/*
-	 * MTLAddDevice asserts conformsToProtocol: MTLDevice (metal-3), then
-	 * MTLDeviceSPI (metal-4): add every MTLDevice* protocol at runtime, so
-	 * methods we do not implement still go to the logging stub.
-	 */
+	/* MTLAddDevice asserts MTLDevice, then MTLDeviceSPI: add every MTLDevice* protocol */
 	unsigned int n = 0;
 	Protocol * __unsafe_unretained *all = objc_copyProtocolList(&n);
 	char names[400] = "";
@@ -76,48 +403,105 @@ stub(id self, SEL cmd, ...)
 	}
 	free(all);
 	lg("bundle loaded (MarbleMetalDevice), protocols added:%s", names);
+
+	/*
+	 * _MTLDevice implements many MTLDevice methods itself (abstract: nil or
+	 * raise), so resolveInstanceMethod never sees them (metal-7: CA's
+	 * new_metal_context got nil from -newCommandQueue). Put a logging stub
+	 * on this class for every MTLDevice / MTLDeviceSPI method that it does
+	 * not define itself, NSObject's methods excepted.
+	 */
+	Protocol *nsobj = objc_getProtocol("NSObject");
+	unsigned int over = 0;
+	for (unsigned int k = 0; k < 2; k++) {
+		Protocol *pr = objc_getProtocol(k ? "MTLDeviceSPI" : "MTLDevice");
+		for (int req = 0; pr && req < 2; req++) {
+			unsigned int m = 0;
+			struct objc_method_description *md = protocol_copyMethodDescriptionList(pr, req, YES, &m);
+			for (unsigned int i = 0; i < m; i++) {
+				SEL sel = md[i].name;
+				if (protocol_getMethodDescription(nsobj, sel, YES, YES).name ||
+				    protocol_getMethodDescription(nsobj, sel, NO, YES).name) {
+					continue;
+				}
+				Method own = NULL;
+				unsigned int cnt = 0;
+				Method *ml = class_copyMethodList(self, &cnt);
+				for (unsigned int j = 0; j < cnt; j++) {
+					if (method_getName(ml[j]) == sel) {
+						own = ml[j];
+					}
+				}
+				free(ml);
+				if (!own && resolve(self, sel, YES)) {
+					over++;
+				}
+			}
+			free(md);
+		}
+	}
+	lg("MarbleMetalDevice: %u protocol methods stubbed", over);
 }
 
 + (BOOL)resolveInstanceMethod:(SEL)sel
 {
-	lg("resolve -%s", sel_getName(sel));
-	class_addMethod(self, sel, (IMP)stub, "@@:");
-	return YES;
+	return resolve(self, sel, YES);
 }
 
 + (BOOL)resolveClassMethod:(SEL)sel
 {
-	lg("resolve +%s", sel_getName(sel));
-	class_addMethod(object_getClass(self), sel, (IMP)stub, "@@:");
-	return YES;
+	return resolve(self, sel, NO);
+}
+
+/* Metal asks the plugin class for its bundle (metal-1) */
++ (NSBundle *)bundleForClass
+{
+	/* not [NSBundle bundleForClass:], which asks +bundleForClass again (metal-6: stack overflow) */
+	lg("MarbleMetalDevice +bundleForClass -> bundle");
+	return [NSBundle bundleWithPath:@"/System/Library/Extensions/MarbleMetal.bundle"];
 }
 
 - (instancetype)initWithAcceleratorPort:(mach_port_t)port
 {
-	/* -[_MTLDevice initWithAcceleratorPort:] is abstract (raises unrecognized selector, metal-2) */
-	lg("initWithAcceleratorPort: %u -> [_MTLDevice init]", port);
+	/* -[_MTLDevice initWithAcceleratorPort:] is abstract (raises, metal-2) */
 	if ((self = [super init])) {
 		_port = port;
+		the_device = self;
 	}
-	lg("initWithAcceleratorPort: super returned %p", self);
+	lg("MarbleMetalDevice -initWithAcceleratorPort:%u -> %p", port, self);
 	return self;
 }
 
-- (instancetype)initWithAcceleratorPort:(mach_port_t)port options:(id)options
+
+/* ---- argument logging for the calls that decide the shader path (G4) ---- */
+
+- (id)newPipelineLibraryWithFilePath:(NSString *)path error:(NSError **)err
 {
-	lg("initWithAcceleratorPort:%u options:%s", port, options ? [[options description] UTF8String] : "nil");
-	return [self initWithAcceleratorPort:port];
+	lg("MarbleMetalDevice -newPipelineLibraryWithFilePath:%s", path.UTF8String);
+	return probe_new("MTLPipelineLibrarySPI");
 }
 
-- (instancetype)initWithAcceleratorPort:(mach_port_t)port simultaneousInstances:(unsigned long)n
+- (id)newLibraryWithFile:(NSString *)path error:(NSError **)err
 {
-	lg("initWithAcceleratorPort:%u simultaneousInstances:%lu", port, n);
-	return [self initWithAcceleratorPort:port];
+	lg("MarbleMetalDevice -newLibraryWithFile:%s", path.UTF8String);
+	return probe_new("MTLLibrary");
+}
+
+- (id)newLibraryWithURL:(NSURL *)url error:(NSError **)err
+{
+	lg("MarbleMetalDevice -newLibraryWithURL:%s", url.absoluteString.UTF8String);
+	return probe_new("MTLLibrary");
+}
+
+- (id)newTextureWithDescriptor:(id)d
+{
+	lg("MarbleMetalDevice -newTextureWithDescriptor: %s", [[d description] UTF8String]);
+	return probe_new("MTLTexture");
 }
 
 - (NSString *)name
 {
-	lg("call -name");
+	lg("MarbleMetalDevice -name");
 	return @"Adreno 725 (marble probe)";
 }
 

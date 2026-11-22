@@ -191,3 +191,21 @@ G0 ─┬─ G1 (커널 Adreno) ── G2 (user client + Mesa) ──┐
 - 이 모드에선 backboardd가 크래시 루프 → 화면/SpringBoard 안 됨 (프로브 전용, `marblemetal=1`일 때만)
 - 다음: 프로퍼티 getter에 그럴듯한 값 (AGX A11 기준) 반환, 크래시 주소 심볼화, `_MTLDevice`가 구현한 메서드도 로그 (상속 메서드 트램펄린) → CoreAnimation이 장치에 요구하는 API 목록 완성
 
+### 2026-11-22 — G3 Metal 프로브 2단계: CoreAnimation이 쓰는 Metal API 측정 ✅ (`build-local/logs/metal-6..9.log`)
+
+- 프로브 번들 개선 (`userland/marblemetal/MarbleMetal.m`):
+  - 모르는 셀렉터의 **실제 타입**을 Metal 프로토콜에서 조회 (`_protocol_getMethodTypeEncoding`) → 타입에 맞는 스텁: `id<MTLxxx>`는 그 프로토콜을 따르는 새 프로브 객체 (호출 체인이 이어짐), 정수는 이름으로 그럴듯한 한계값, BOOL은 NO, 구조체는 크기별 스텁
+  - `_MTLDevice`가 이미 구현한 메서드 (추상: nil/예외)도 가로채도록 로드 시 MTLDevice/MTLDeviceSPI 메서드 491개를 우리 클래스에 스텁으로 덮어씀 (NSObject 것 제외). metal-7에서 CA가 `-newCommandQueue` nil을 받아 `new_metal_context` 실패 → `CA::WindowServer::EAGLServer::renderer()` null 역참조였음
+  - 프로브 객체의 `-device`는 진짜 장치를 돌려줌 (CA가 큐와 장치 일치 검사)
+  - `+bundleForClass`가 `[NSBundle bundleForClass:]`를 부르면 무한 재귀 (metal-6, 스택 오버플로) → 경로로 번들 반환
+- **결과 (metal-8/9): backboardd가 프로브 장치로 크래시 없이 계속 돎.** CA 초기화 순서:
+  1. 장치 기능 질의 ~181개 (`supports*`), `featureProfile`, `argumentBuffersSupport`, `maxBufferLength` 등 한계값
+  2. `newCommandQueue` (+ `setLabel:`, `setSubmissionQueue:`, `setCompletionQueue:`, `setGPUPriority:`), `newDepthStencilStateWithDescriptor:`
+  3. `newLibraryWithURL: QuartzCore.framework/default.metallib`, **`newPipelineLibraryWithFilePath: QuartzCore.framework/default.pipelinelib`** + `setDisableRunTimeCompilation:YES`
+  4. **이름으로 렌더 파이프라인 21개**: `P0081Xm_A2Xghfc`, `PBGRAXm_Tds4A2Xhf_Isrc`, `PBGRAXm_Tn11A2Xhf_Isrc`, `PRGBAXm_A2Xghfc`, `PL555Xm_A2Xghfc` … (`newRenderPipelineStateWithName:options:reflection:error:`)
+  5. `newTextureWithDescriptor:` (14+), `newTextureWithDescriptor:iosurface:plane:` (화면 IOSurface), `newBufferWithLength:options:`, `newBufferWithBytesNoCopy:…`, `replaceRegion:…withBytes:…`
+  6. 매 프레임: `commandQueue commandBuffer` → `renderCommandEncoderWithDescriptor:` / `blitCommandEncoder` → `enqueue`, `addScheduledHandler:`, `addCompletedHandler:`
+  - 그 밖에 `HDRProcessing.framework/default.metallib`
+- **`default.pipelinelib`은 디렉터리**: `functions` (헤더 `LPPM`, 셰이더 IR, `air.` 인트린식 878개), `pipelines.desc` (파이프라인 1,079개: 이름 → `com.apple.coreanimation.vert.*`/`frag.*` 함수 + 형식), GPU 세대별 AGX 바이너리 `pipelines.g4p … g15p` (A11 = `g10p`). → **G4 범위가 정해짐**: `pipelines.desc` + `functions`(AIR)로 CA 파이프라인을 Adreno용으로 미리 컴파일해 우리 장치가 이름으로 내주면 됨 (런타임 컴파일 불필요)
+- 아직 안 된 것: `MTLRenderCommandEncoder`/`MTLBlitCommandEncoder` 등은 이 프로세스에 프로토콜이 등록돼 있지 않아 nil 반환 → 인코더 단계의 API(draw/blit 호출)는 다음 프로브에서. SpringBoard도 이 모드에서 abort (원인 미확인)
+
