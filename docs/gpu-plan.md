@@ -352,3 +352,16 @@ G5-1로 AIR→NIR→ir3 결과가 GPU에서 맞게 도는 것을 확인했으니
   - gallium이 여러 스레드에서 GEM_NEW → 핸들 중복 → GPU 멈춤 → marbledrm에 mutex
   - 커널이 wait 중에 잠금을 쥐고 있어 다른 스레드의 submit이 막힘 → wait는 잠금 밖에서 (패치 1026)
 - 다음: **R3** — 프로브 대신 MarbleMetal이 실제 MTLDevice를 gallium 위에 구현
+
+### 2026-11-22 — G5 R3 계획과 R3a: 사용자 메모리를 GPU로 (`build-local/logs/gpuimport-1.log`)
+
+R3(실제 MTLDevice)를 네 단계로 나눔:
+
+| 단계 | 내용 |
+|---|---|
+| **R3a** ✅ | 작업(task) 메모리(IOSurface·malloc)를 GPU에 매핑. 커널 `'marb'` 선택자 5 (IOMemoryDescriptor로 wire → 커널 매핑 → 페이지 단위 GPU VA, 패치 1027), marbledrm이 dma-buf 토큰으로 노출 → gallium `resource_from_handle(FD)` (Mesa는 `lseek` 대신 `marbledrm_import_size`) |
+| R3b | MarbleMetal 객체를 gallium 위로: MTLBuffer/MTLTexture (IOSurface는 R3a 경로), 큐/커맨드 버퍼(완료 핸들러 스레드), 샘플러/depth-stencil. `pipelines.desc` 파이프라인 레코드의 정점 디스크립터·색 형식·블렌드를 파싱하고, 21개 파이프라인의 NIR을 호스트에서 만들어 번들에 넣음 |
+| R3c | 렌더 인코더(viewport/scissor/버퍼/텍스처/샘플러/draw, 색 첨부 load/store) → gallium, 블릿(copy, mipmap) → `resource_copy_region`/`blit` |
+| R3d | backboardd가 잠금화면 프레임을 GPU로 합성 |
+
+- R3a 결과: 기기에서 `tds4i`가 `posix_memalign`으로 잡은 메모리(0x5a로 채움)를 렌더 타깃으로 가져와 그림 → **CPU가 그 메모리를 직접 읽어 초록 4096**. backboardd·SpringBoard 모두 같음

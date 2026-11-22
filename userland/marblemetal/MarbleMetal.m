@@ -497,6 +497,8 @@ int catest_run(const char *test, const char *vs_path, const char *fs_path);
 						lg("mesa self-test: bundle image at %p (catest_run %p)", di.dli_fbase, (void *)catest_run);
 					}
 					lg("mesa self-test -> %d", catest_run("tds4", vs.UTF8String, fs.UTF8String));
+					/* R3: render target in imported task memory */
+					lg("mesa import self-test -> %d", catest_run("tds4i", vs.UTF8String, fs.UTF8String));
 				}
 #endif
 			});

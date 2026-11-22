@@ -20,6 +20,9 @@
  *          MVP; the fragment shader writes 0 -> a 32x32 zero square.
  *   green  path_blit_vert_lph + air/const_green_frag.ll (half4(0,1,0,1)):
  *          the same quad in green, checks a non-zero fragment output.
+ *   tds4i  (iOS) tds4 into a render target that is task memory imported
+ *          through marbledrm_import (R3: how IOSurfaces reach the GPU);
+ *          the CPU reads that memory directly afterwards.
  *   tds4   downsample_blur_vert_lph + downsample_4_frag_lph: a full-screen
  *          quad sampling a 64x64 green texture with 4 taps weighted 0.25
  *          and edr_scale 1 -> green everywhere.
@@ -53,6 +56,7 @@
 #include "util/u_math.h"
 #include "util/xmlconfig.h"
 #include "util/driconf.h"
+#include "drm-uapi/drm_fourcc.h"
 
 #define W 64
 #define H 64
@@ -215,7 +219,28 @@ catest_run(const char *test, const char *vs_path, const char *fs_path)
       .bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_SAMPLER_VIEW,
       .usage = PIPE_USAGE_DEFAULT,
    };
-   struct pipe_resource *rt = screen->resource_create(screen, &rt_tmpl);
+   struct pipe_resource *rt;
+#ifdef CATEST_IOS
+   extern int marbledrm_import(void *ptr, size_t size);
+   uint32_t *imported = NULL;
+   bool import = !strcmp(test, "tds4i");
+   if (import) {
+      if (posix_memalign((void **)&imported, 16384, W * H * 4))
+         fail("no memory");
+      memset(imported, 0x5a, W * H * 4);
+      int tok = marbledrm_import(imported, W * H * 4);
+      if (tok < 0)
+         fail("import failed");
+      struct winsys_handle wh = { .type = WINSYS_HANDLE_TYPE_FD, .handle = (unsigned)tok, .stride = W * 4,
+                                  .offset = 0, .modifier = DRM_FORMAT_MOD_LINEAR };
+      rt_tmpl.bind = PIPE_BIND_RENDER_TARGET | PIPE_BIND_LINEAR | PIPE_BIND_SHARED;
+      rt = screen->resource_from_handle(screen, &rt_tmpl, &wh, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE);
+      if (!rt)
+         fail("resource_from_handle failed");
+      test = "tds4";
+   } else
+#endif
+      rt = screen->resource_create(screen, &rt_tmpl);
    struct pipe_framebuffer_state fbs = { .width = W, .height = H, .nr_cbufs = 1 };
    fbs.cbufs[0] = (struct pipe_surface){ .format = rt_tmpl.format, .texture = rt };
    pipe->set_framebuffer_state(pipe, &fbs);
@@ -319,7 +344,16 @@ catest_run(const char *test, const char *vs_path, const char *fs_path)
    /* read the render target back */
    struct pipe_box box = { .width = W, .height = H, .depth = 1 };
    struct pipe_transfer *xfer = NULL;
-   const uint32_t *px = pipe->texture_map(pipe, rt, 0, PIPE_MAP_READ, &box, &xfer);
+   const uint32_t *px;
+   static struct pipe_transfer direct = { .stride = W * 4 };
+#ifdef CATEST_IOS
+   if (import) {
+      px = imported; /* straight from the task's memory: what an IOSurface reader sees */
+      xfer = &direct;
+      say("catest: render target is imported memory %p\n", (void *)imported);
+   } else
+#endif
+      px = pipe->texture_map(pipe, rt, 0, PIPE_MAP_READ, &box, &xfer);
    unsigned n_red = 0, n_green = 0, n_zero = 0, n_other = 0;
    if (px) {
       for (unsigned y = 0; y < H; y++) {
@@ -337,7 +371,8 @@ catest_run(const char *test, const char *vs_path, const char *fs_path)
          }
       }
       say("catest: %s done: %u green, %u red, %u zero, %u other; first %08x\n", test, n_green, n_red, n_zero, n_other, px[0]);
-      pipe->texture_unmap(pipe, xfer);
+      if (xfer != &direct)
+         pipe->texture_unmap(pipe, xfer);
    } else {
       say("catest: %s done, render target not mappable\n", test);
    }

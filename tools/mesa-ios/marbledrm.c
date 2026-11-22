@@ -44,6 +44,17 @@ static unsigned nbo = 1; /* GEM handle 0 is invalid */
 
 void marbledrm_log(const char *fmt, ...);
 void *marbledrm_mmap(int fd, uint64_t offset, size_t size);
+int marbledrm_import(void *ptr, size_t size);
+int marbledrm_import_size(int fd);
+
+/*
+ * Imported task memory (IOSurface, malloc) goes to gallium as a "dma-buf":
+ * marbledrm_import() returns a token TOKEN_BASE + GEM handle that
+ * resource_from_handle(WINSYS_HANDLE_TYPE_FD) passes back through
+ * drmPrimeFDToHandle(); mesa-ios.patch asks marbledrm_import_size() instead
+ * of lseek() for its size.
+ */
+#define TOKEN_BASE 0x10000
 
 void
 marbledrm_log(const char *fmt, ...)
@@ -325,9 +336,49 @@ mmap_locked(uint64_t offset)
    return bo[h].map;
 }
 
-/* prime / syncobj: never offered (drmGetCap says no) */
+int
+marbledrm_import(void *ptr, size_t size)
+{
+   if (marb_open())
+      return -1;
+   pthread_mutex_lock(&lock);
+   int r = -1;
+   uint64_t in[2] = { (uint64_t)(uintptr_t)ptr, size }, out[2];
+   uint32_t n = 2;
+   kern_return_t kr = nbo < MAX_BOS ? IOConnectCallScalarMethod(conn, 5, in, 2, out, &n) : KERN_RESOURCE_SHORTAGE;
+   if (kr == KERN_SUCCESS) {
+      bo[nbo].size = size;
+      bo[nbo].khandle = (uint32_t)out[0];
+      bo[nbo].va = out[1];
+      bo[nbo].map = ptr;
+      r = TOKEN_BASE + (int)nbo++;
+   } else {
+      marbledrm_log("marbledrm: import of %p+%zu failed (%#x)\n", ptr, size, kr);
+   }
+   pthread_mutex_unlock(&lock);
+   return r;
+}
+
+int
+marbledrm_import_size(int fd)
+{
+   unsigned h = (unsigned)(fd - TOKEN_BASE);
+   return fd >= TOKEN_BASE && h < nbo ? (int)bo[h].size : -1;
+}
+
+int
+drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *h)
+{
+   (void)fd;
+   unsigned g = (unsigned)(prime_fd - TOKEN_BASE);
+   if (prime_fd < TOKEN_BASE || g >= nbo)
+      return -EINVAL;
+   *h = g;
+   return 0;
+}
+
+/* export / syncobj: never offered (drmGetCap says no) */
 int drmPrimeHandleToFD(int fd, uint32_t h, uint32_t flags, int *prime_fd) { (void)fd; (void)h; (void)flags; (void)prime_fd; return -ENOSYS; }
-int drmPrimeFDToHandle(int fd, int prime_fd, uint32_t *h) { (void)fd; (void)prime_fd; (void)h; return -ENOSYS; }
 int drmSyncobjDestroy(int fd, uint32_t h) { (void)fd; (void)h; return -ENOSYS; }
 int drmSyncobjExportSyncFile(int fd, uint32_t h, int *sync_fd) { (void)fd; (void)h; (void)sync_fd; return -ENOSYS; }
 int drmSyncobjFDToHandle(int fd, int obj_fd, uint32_t *h) { (void)fd; (void)obj_fd; (void)h; return -ENOSYS; }

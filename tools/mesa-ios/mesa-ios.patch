@@ -11,10 +11,26 @@ index 2ee1bf0..432c80c 100644
    with_any_vk,
    with_clc,
 diff --git a/src/freedreno/drm/freedreno_bo.c b/src/freedreno/drm/freedreno_bo.c
-index 6eda810..36a9bef 100644
+index 6eda810..f02b3e4 100644
 --- a/src/freedreno/drm/freedreno_bo.c
 +++ b/src/freedreno/drm/freedreno_bo.c
-@@ -618,8 +618,15 @@ fd_bo_map_os_mmap(struct fd_bo *bo)
+@@ -245,9 +245,15 @@ restart:
+    if (bo)
+       goto out_unlock;
+ 
++#ifdef __APPLE__
++   /* marble (iOS): imports are tokens from marbledrm_import() */
++   extern int marbledrm_import_size(int fd);
++   size = marbledrm_import_size(fd);
++#else
+    /* lseek() to get bo size */
+    size = lseek(fd, 0, SEEK_END);
+    lseek(fd, 0, SEEK_CUR);
++#endif
+ 
+    bo = import_bo_from_handle(dev, size, handle);
+ 
+@@ -618,8 +624,15 @@ fd_bo_map_os_mmap(struct fd_bo *bo)
     if (ret) {
        return NULL;
     }
