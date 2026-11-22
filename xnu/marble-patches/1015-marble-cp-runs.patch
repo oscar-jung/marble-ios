@@ -1,0 +1,377 @@
+--- a/bsd/dev/marble_gpu.c
++++ b/bsd/dev/marble_gpu.c
+@@ -140,7 +140,7 @@
+ #define SCM_INTERRUPTED		1
+ 
+ static struct scm_res
+-scm(uint32_t svc, uint32_t cmd, uint64_t arginfo, uint64_t p0, uint64_t p1, uint64_t p2)
++scm4(uint32_t svc, uint32_t cmd, uint64_t arginfo, uint64_t p0, uint64_t p1, uint64_t p2, uint64_t p3)
+ {
+ 	struct scm_res r;
+ 	uint64_t fn = 0x42000000u | svc << 8 | cmd, a6 = 0;
+@@ -152,7 +152,7 @@
+ 		register uint64_t x2 __asm__("x2") = p0;
+ 		register uint64_t x3 __asm__("x3") = p1;
+ 		register uint64_t x4 __asm__("x4") = p2;
+-		register uint64_t x5 __asm__("x5") = 0;
++		register uint64_t x5 __asm__("x5") = p3;
+ 		register uint64_t x6 __asm__("x6") = a6;
+ 
+ 		__asm__ volatile ("smc #0"
+@@ -181,6 +181,12 @@
+ 		a6 = 0;
+ 		delay(30 * 1000);
+ 	}
++}
++
++static struct scm_res
++scm(uint32_t svc, uint32_t cmd, uint64_t arginfo, uint64_t p0, uint64_t p1, uint64_t p2)
++{
++	return scm4(svc, cmd, arginfo, p0, p1, p2, 0);
+ }
+ 
+ static uint32_t
+@@ -472,7 +478,7 @@
+ 
+ 	/* What the boot chain left: valid SMRs and the context banks they use. */
+ 	uint8_t cb_used[128] = { 0 };
+-	int smr_free = -1, smr_free2 = -1;
++	int smr_free = -1, smr_free2 = -1, smr_free3 = -1;
+ 	for (uint32_t i = 0; i < nsmr; i++) {
+ 		uint32_t smr = rd(smmu, SMMU_SMR(i)), s2cr = rd(smmu, SMMU_S2CR(i));
+ 		if (smr & (1u << 31)) {
+@@ -481,13 +487,14 @@
+ 			if (((s2cr >> 16) & 3) == 0) {
+ 				cb_used[s2cr & 0xff] = 1;
+ 			}
+-			if ((smr & 0x7fff) == GMU_SID || (smr & 0x7fff) == GPU_SID) {
++			if ((smr & 0x7fff) == GMU_SID || (smr & 0x7fff) == GPU_SID || (smr & 0x7fff) == 1) {
+ 				printf("MARBLE GPU: smmu: stream %x already routed, stopping\n", GMU_SID);
+ 				return -1;
+ 			}
+ 		} else {
++			smr_free3 = smr_free2;
+ 			smr_free2 = smr_free;
+-			smr_free = (int)i;      /* highest free, and the one above it */
++			smr_free = (int)i;      /* the three highest free */
+ 		}
+ 	}
+ 	for (int n = (int)ncb - 1; n >= 0; n--) {
+@@ -499,8 +506,10 @@
+ 			printf("MARBLE GPU: smmu cb %2d sctlr %08x cbar %08x (in use)\n", n, sctlr, rd(gr1, SMMU_CBAR(n)));
+ 		}
+ 	}
+-	printf("MARBLE GPU: smmu: free smr %d, free cb %d\n", smr_free, gmu_cb);
+-	if (smr_free < 0 || smr_free2 < 0 || gmu_cb < 0) {
++	printf("MARBLE GPU: smmu: free smr %d/%d, free cb %d, cb0 %s\n", smr_free, smr_free2, gmu_cb,
++	    cb_used[0] || (rd(smmu_cb, CB_SCTLR) & 1) ? "IN USE" : "free");
++	if (smr_free < 0 || smr_free2 < 0 || smr_free3 < 0 || gmu_cb <= 1 || cb_used[0] || cb_used[1] ||
++	    (rd(smmu_cb, CB_SCTLR) & 1) || (rd(smmu_cb + smmu_pgsize, CB_SCTLR) & 1)) {
+ 		return -1;
+ 	}
+ 
+@@ -521,24 +530,32 @@
+ 	}
+ 	printf("MARBLE GPU: gmu memory %llx (va %lx), %u level-3 tables\n", gm_pa, gm, gm_l3_used);
+ 
+-	/* Context bank: stage 1, AArch64, VMID gmu_cb + 1, ASID 0 */
+-	vm_offset_t cb = smmu_cb + (vm_offset_t)gmu_cb * smmu_pgsize;
+-	wr(cb, CB_SCTLR, 0);
+-	wr(cb, CB_FSR, rd(cb, CB_FSR));
+-	wr(cb, CB_TCR2, (7u << 15) /* SEP upstream */ | (oas > 5 ? 5 : oas));
+-	*(volatile uint64_t *)(cb + CB_TTBR0) = gm_pa + GM_L1;
+-	wr(cb, CB_TCR, (1u << 23) /* EPD1 */ | (3u << 12) | (1u << 10) | (1u << 8) | 32u);
+-	wr(cb, CB_MAIR0, 0xff | 0x04 << 8 | 0x44 << 16);   /* 0 WB, 1 device, 2 NC */
+-	wr(gr1, SMMU_CBA2R(gmu_cb), 1);                 /* VA64 */
+-	wr(gr1, SMMU_CBAR(gmu_cb), (1u << 16) /* S1 trans, S2 bypass */ | (3u << 8) | (0xfu << 12) |
+-	    (uint32_t)(gmu_cb + 1));
+-	wr(smmu, SMMU_TLBIVMID, (uint32_t)(gmu_cb + 1));
+-	wr(smmu, SMMU_TLBGSYNC, 0);
+-	if (poll(smmu, SMMU_TLBGSTATUS, 1, 0, 10000)) {
+-		printf("MARBLE GPU: smmu tlb sync timeout\n");
+-	}
++	/*
++	 * Context banks: stage 1, AArch64, VMID n + 1, ASID 0, same page tables.
++	 * GMU on a free high bank; GPU on bank 0 as Linux (adreno-smmu: the CP's
++	 * SMMU aperture is bank 0, opened by SCM set_gpu_smmu_aperture(0)).
++	 */
+ 	CleanPoC_DcacheRegion(gm, GM_SIZE);
+-	wr(cb, CB_SCTLR, (1u << 6) | (1u << 5) | (1u << 2) | (1u << 1) | 1u);  /* CFIE CFRE AFE TRE M */
++	for (int k = 0; k < 3; k++) {
++		int n = k == 0 ? gmu_cb : k - 1;       /* GMU bank, then 0 (GPU), 1 (LPAC) */
++		vm_offset_t cb = smmu_cb + (vm_offset_t)n * smmu_pgsize;
++		wr(cb, CB_SCTLR, 0);
++		wr(cb, CB_FSR, rd(cb, CB_FSR));
++		wr(cb, CB_TCR2, (7u << 15) /* SEP upstream */ | (oas > 5 ? 5 : oas));
++		*(volatile uint64_t *)(cb + CB_TTBR0) = gm_pa + GM_L1;
++		wr(cb, CB_TCR, (1u << 23) /* EPD1 */ | (3u << 12) | (1u << 10) | (1u << 8) | 32u);
++		wr(cb, CB_MAIR0, 0xff | 0x04 << 8 | 0x44 << 16);   /* 0 WB, 1 device, 2 NC */
++		wr(gr1, SMMU_CBA2R(n), 1);                      /* VA64 */
++		wr(gr1, SMMU_CBAR(n), (1u << 16) /* S1 trans, S2 bypass */ | (3u << 8) | (0xfu << 12) |
++		    (uint32_t)(n + 1));
++		wr(smmu, SMMU_TLBIVMID, (uint32_t)(n + 1));
++		wr(smmu, SMMU_TLBGSYNC, 0);
++		if (poll(smmu, SMMU_TLBGSTATUS, 1, 0, 10000)) {
++			printf("MARBLE GPU: smmu tlb sync timeout\n");
++		}
++		wr(cb, CB_SCTLR, (1u << 6) | (1u << 5) | (1u << 2) | (1u << 1) | 1u);  /* CFIE CFRE AFE TRE M */
++	}
++	vm_offset_t cb = smmu_cb + (vm_offset_t)gmu_cb * smmu_pgsize;
+ 	wr(smmu, SMMU_S2CR(smr_free), (uint32_t)gmu_cb);       /* type 0: translate */
+ 	wr(smmu, SMMU_SMR(smr_free), (1u << 31) | (GMU_SID_MASK << 16) | GMU_SID);
+ 	/*
+@@ -546,9 +563,13 @@
+ 	 * SMR/S2CR area (GR0 0x800+) takes an external abort (cp-3), while the
+ 	 * context bank registers stay readable.
+ 	 */
+-	wr(smmu, SMMU_S2CR(smr_free2), (uint32_t)gmu_cb);
++	wr(smmu, SMMU_S2CR(smr_free2), 0);
+ 	wr(smmu, SMMU_SMR(smr_free2), (1u << 31) | (GMU_SID_MASK << 16) | GPU_SID);
+-	printf("MARBLE GPU: smmu: stream %x (gpu) -> smr %d -> cb %d\n", GPU_SID, smr_free2, gmu_cb);
++	printf("MARBLE GPU: smmu: stream %x (gpu) -> smr %d -> cb 0\n", GPU_SID, smr_free2);
++	/* LPAC (gfx3d_lpac, stream 1): kgsl gives it its own bank and SMMU aperture */
++	wr(smmu, SMMU_S2CR(smr_free3), 1);
++	wr(smmu, SMMU_SMR(smr_free3), (1u << 31) | (GMU_SID_MASK << 16) | 1u);
++	printf("MARBLE GPU: smmu: stream 1 (lpac) -> smr %d -> cb 1\n", smr_free3);
+ 	printf("MARBLE GPU: smmu: stream %x -> smr %d -> cb %d (sctlr %08x tcr %08x ttbr0 %llx)\n",
+ 	    GMU_SID, smr_free, gmu_cb, rd(cb, CB_SCTLR), rd(cb, CB_TCR), *(volatile uint64_t *)(cb + CB_TTBR0));
+ 	return 0;
+@@ -560,10 +581,13 @@
+ 	if (gmu_cb < 0) {
+ 		return;
+ 	}
+-	vm_offset_t cb = smmu_cb + (vm_offset_t)gmu_cb * smmu_pgsize;
+-	uint32_t fsr = rd(cb, CB_FSR);
+-	printf("MARBLE GPU: smmu %s: cb fsr %08x far %llx fsynr0 %08x sgfsr %08x\n", when, fsr,
+-	    *(volatile uint64_t *)(cb + CB_FAR), rd(cb, CB_FSYNR0), rd(smmu, SMMU_SGFSR));
++	for (int k = 0; k < 2; k++) {
++		int n = k ? 0 : gmu_cb;
++		vm_offset_t cb = smmu_cb + (vm_offset_t)n * smmu_pgsize;
++		uint32_t fsr = rd(cb, CB_FSR);
++		printf("MARBLE GPU: smmu %s: cb %d fsr %08x far %llx fsynr0 %08x sgfsr %08x\n", when, n, fsr,
++		    *(volatile uint64_t *)(cb + CB_FAR), rd(cb, CB_FSYNR0), rd(smmu, SMMU_SGFSR));
++	}
+ }
+ 
+ /* ---- 5. GMU boot (a6xx_gmu.c: rpmh_init, fw_load, fw_start, gmu_start; a7xx paths) ---- */
+@@ -1018,9 +1042,15 @@
+ 	 * a6xx_gmu_set_initial_freq -> a6xx_hfi_set_freq: the GPU level the GMU
+ 	 * votes when it powers GX. Without it OOB GPU_SET never completed
+ 	 * (hfi-1/2: GX GDSC requested on, power-up never completes, RSC idle).
+-	 * Lowest real level (index 1, 220 MHz); bw index 0 as Linux for A730.
++	 * Lowest real level (index 1, 220 MHz).
+ 	 */
+-	uint32_t pv[4] = { 0, 1 /* ack_type: blocking */, 1 /* perf index */, 0 /* bw index */ };
++	/*
++	 * bw index 6 (bw table row 6), not 0: with no GPU DDR vote the phone
++	 * reset a few ms after the SQE started (cp-5). kgsl votes the default
++	 * bus level before the CP starts (gen7_hfi_start: kgsl_pwrctrl_axi);
++	 * Linux uses an APPS interconnect vote instead, which XNU has not.
++	 */
++	uint32_t pv[4] = { 0, 1 /* ack_type: blocking */, 1 /* perf index */, 6 /* bw index */ };
+ 	return hfi_send(HFI_H2F_MSG_GX_BW_PERF_VOTE, pv, sizeof(pv), "gx bw/perf vote");
+ }
+ 
+@@ -1132,6 +1162,8 @@
+ #define CP_SET_SECURE_MODE	0x66
+ 
+ static uint32_t ring_w;
++static const uint8_t *zap_blob;
++static uint32_t zap_blob_len;
+ 
+ static inline void gpu_wr(uint32_t dw, uint32_t v) { wr(gpu, dw << 2, v); }
+ static inline uint32_t gpu_rd(uint32_t dw) { return rd(gpu, dw << 2); }
+@@ -1166,7 +1198,7 @@
+ 	for (t = 0; t < 500000; t += 10) {
+ 		rptr = gpu_rd(R_CP_RB_RPTR);
+ 		st = gpu_rd(R_RBBM_STATUS);
+-		if (rptr == ring_w && !(st & ~(1u << 23 /* CP_AHB_BUSY_CX_MASTER */))) {
++		if (rptr == ring_w && !(st & ~1u /* bit 0 CP_AHB_BUSY_CX_MASTER, _a6xx_check_idle */)) {
+ 			break;
+ 		}
+ 		delay(10);
+@@ -1193,6 +1225,90 @@
+ 	printf("MARBLE GPU: %s: memory at gpu va %x = %08x (want %08x)%s\n", what, GPU_VA_SCRATCH + off, *s, val,
+ 	    *s == val ? " - GPU WROTE MEMORY" : "");
+ 	return r || *s != val ? -1 : 0;
++}
++
++/* kgsl gen7_0_0_hwcg_regs (= Linux a730_hwcg), used by gen7_4_0 (A725): {dword offset, value} */
++static const uint32_t a725_hwcg[][2] = {
++	{ 0x000b0, 0x02222222 },	/* RBBM_CLOCK_CNTL_SP0 */
++	{ 0x000b4, 0x02022222 },	/* RBBM_CLOCK_CNTL2_SP0 */
++	{ 0x000bc, 0x0000f3cf },	/* RBBM_CLOCK_HYST_SP0 */
++	{ 0x000b8, 0x00000080 },	/* RBBM_CLOCK_DELAY_SP0 */
++	{ 0x000c0, 0x22222220 },	/* RBBM_CLOCK_CNTL_TP0 */
++	{ 0x000c4, 0x22222222 },	/* RBBM_CLOCK_CNTL2_TP0 */
++	{ 0x000c8, 0x22222222 },	/* RBBM_CLOCK_CNTL3_TP0 */
++	{ 0x000cc, 0x00222222 },	/* RBBM_CLOCK_CNTL4_TP0 */
++	{ 0x000e0, 0x77777777 },	/* RBBM_CLOCK_HYST_TP0 */
++	{ 0x000e4, 0x77777777 },	/* RBBM_CLOCK_HYST2_TP0 */
++	{ 0x000e8, 0x77777777 },	/* RBBM_CLOCK_HYST3_TP0 */
++	{ 0x000ec, 0x00077777 },	/* RBBM_CLOCK_HYST4_TP0 */
++	{ 0x000d0, 0x11111111 },	/* RBBM_CLOCK_DELAY_TP0 */
++	{ 0x000d4, 0x11111111 },	/* RBBM_CLOCK_DELAY2_TP0 */
++	{ 0x000d8, 0x11111111 },	/* RBBM_CLOCK_DELAY3_TP0 */
++	{ 0x000dc, 0x00011111 },	/* RBBM_CLOCK_DELAY4_TP0 */
++	{ 0x0010b, 0x22222222 },	/* RBBM_CLOCK_CNTL_UCHE */
++	{ 0x00110, 0x00000004 },	/* RBBM_CLOCK_HYST_UCHE */
++	{ 0x0010f, 0x00000002 },	/* RBBM_CLOCK_DELAY_UCHE */
++	{ 0x000f0, 0x22222222 },	/* RBBM_CLOCK_CNTL_RB0 */
++	{ 0x000f4, 0x01002222 },	/* RBBM_CLOCK_CNTL2_RB0 */
++	{ 0x000f8, 0x00002220 },	/* RBBM_CLOCK_CNTL_CCU0 */
++	{ 0x00100, 0x44000f00 },	/* RBBM_CLOCK_HYST_RB_CCU0 */
++	{ 0x00104, 0x25222022 },	/* RBBM_CLOCK_CNTL_RAC */
++	{ 0x00105, 0x00555555 },	/* RBBM_CLOCK_CNTL2_RAC */
++	{ 0x00106, 0x00000011 },	/* RBBM_CLOCK_DELAY_RAC */
++	{ 0x00107, 0x00440044 },	/* RBBM_CLOCK_HYST_RAC */
++	{ 0x00108, 0x04222222 },	/* RBBM_CLOCK_CNTL_TSE_RAS_RBBM */
++	{ 0x00286, 0x00000222 },	/* RBBM_CLOCK_MODE2_GRAS */
++	{ 0x00285, 0x00222222 },	/* RBBM_CLOCK_MODE_BV_GRAS */
++	{ 0x00114, 0x02222223 },	/* RBBM_CLOCK_MODE_GPC */
++	{ 0x00111, 0x00002222 },	/* RBBM_CLOCK_MODE_VFD */
++	{ 0x00288, 0x00222222 },	/* RBBM_CLOCK_MODE_BV_GPC */
++	{ 0x00287, 0x00002222 },	/* RBBM_CLOCK_MODE_BV_VFD */
++	{ 0x0010a, 0x00000000 },	/* RBBM_CLOCK_HYST_TSE_RAS_RBBM */
++	{ 0x00116, 0x04104004 },	/* RBBM_CLOCK_HYST_GPC */
++	{ 0x00113, 0x00000000 },	/* RBBM_CLOCK_HYST_VFD */
++	{ 0x00109, 0x00004000 },	/* RBBM_CLOCK_DELAY_TSE_RAS_RBBM */
++	{ 0x00115, 0x00000200 },	/* RBBM_CLOCK_DELAY_GPC */
++	{ 0x00112, 0x00002222 },	/* RBBM_CLOCK_DELAY_VFD */
++	{ 0x0011b, 0x00002222 },	/* RBBM_CLOCK_MODE_HLSQ */
++	{ 0x0011c, 0x00000000 },	/* RBBM_CLOCK_DELAY_HLSQ */
++	{ 0x0011d, 0x00000000 },	/* RBBM_CLOCK_HYST_HLSQ */
++	{ 0x00117, 0x00000002 },	/* RBBM_CLOCK_DELAY_HLSQ_2 */
++	{ 0x00284, 0x55555552 },	/* RBBM_CLOCK_MODE_BV_LRZ */
++	{ 0x00260, 0x00000223 },	/* RBBM_CLOCK_MODE_CP */
++	{ 0x000ae, 0x8aa8aa82 },	/* RBBM_CLOCK_CNTL */
++	{ 0x533, 0x00000182 },	/* RBBM_ISDB_CNT */
++	{ 0x00044, 0x00000000 },	/* RBBM_RAC_THRESHOLD_CNT */
++	{ 0x00042, 0x00000000 },	/* RBBM_SP_HYST_CNT */
++	{ 0x00118, 0x00000222 },	/* RBBM_CLOCK_CNTL_GMU_GX */
++	{ 0x00119, 0x00000111 },	/* RBBM_CLOCK_DELAY_GMU_GX */
++	{ 0x0011a, 0x00000555 },	/* RBBM_CLOCK_HYST_GMU_GX */
++	{ 0x000b0, 0x02222222 },	/* RBBM_CLOCK_CNTL_SP0 */
++	{ 0x000b4, 0x02022222 },	/* RBBM_CLOCK_CNTL2_SP0 */
++	{ 0x000bc, 0x0000f3cf },	/* RBBM_CLOCK_HYST_SP0 */
++	{ 0x000b8, 0x00000080 },	/* RBBM_CLOCK_DELAY_SP0 */
++	{ 0x000c0, 0x22222220 },	/* RBBM_CLOCK_CNTL_TP0 */
++	{ 0x000c4, 0x22222222 },	/* RBBM_CLOCK_CNTL2_TP0 */
++	{ 0x000c8, 0x22222222 },	/* RBBM_CLOCK_CNTL3_TP0 */
++	{ 0x000cc, 0x00222222 },	/* RBBM_CLOCK_CNTL4_TP0 */
++	{ 0x000e0, 0x77777777 },	/* RBBM_CLOCK_HYST_TP0 */
++	{ 0x000e4, 0x77777777 },	/* RBBM_CLOCK_HYST2_TP0 */
++	{ 0x000e8, 0x77777777 },	/* RBBM_CLOCK_HYST3_TP0 */
++	{ 0x000ec, 0x00077777 },	/* RBBM_CLOCK_HYST4_TP0 */
++	{ 0x000d0, 0x11111111 },	/* RBBM_CLOCK_DELAY_TP0 */
++	{ 0x000d4, 0x11111111 },	/* RBBM_CLOCK_DELAY2_TP0 */
++};
++
++/* gen7_hwcg_set / a6xx_set_hwcg (on): GMU AO CGC, the per-block table, then RBBM_CLOCK_CNTL */
++static void
++hwcg_on(void)
++{
++	gmu_wr(0x23b09, 0x00020000);    /* GPU_GMU_AO_GMU_CGC_MODE_CNTL (a730 gmu_cgc_mode) */
++	gmu_wr(0x23b0a, 0x10111);       /* CGC_DELAY_CNTL */
++	gmu_wr(0x23b0b, 0x5555);        /* CGC_HYST_CNTL */
++	for (uint32_t i = 0; i < sizeof(a725_hwcg) / sizeof(a725_hwcg[0]); i++) {
++		gpu_wr(a725_hwcg[i][0], a725_hwcg[i][1]);
++	}
++	gpu_wr(0x00ae, 0x8aa8aa82);     /* RBBM_CLOCK_CNTL */
+ }
+ 
+ static int
+@@ -1236,6 +1352,27 @@
+ 	gpu_wr(R_CP_LPAC_APRIV_CNTL, 0x0f);
+ 	MARK("rb cmp eco\n");
+ 	gpu_wr(R_RB_CMP_DBG_ECO, gpu_rd(R_RB_CMP_DBG_ECO) | (1u << 11));
++	/*
++	 * kgsl gen7_start for gen7_4_0 (A725), not in Linux: CP icache prefetch
++	 * off (CP_CHICKEN_DBG for BR/BV/LPAC), bank-bit / min access length
++	 * (highest bank bit 16 -> 3, mal 32), hang detection 0xcfffff
++	 */
++	MARK("kgsl gen7 start regs\n");
++	gpu_wr(0x841, 1);
++	gpu_wr(0xada, 1);
++	gpu_wr(0xb30, 1);
++	gpu_wr(0x8e08, (1u << 11) | (1u << 4) | (3u << 1));    /* RB_NC_MODE_CNTL */
++	gpu_wr(0xb604, 3u << 1);                                /* TPL1_NC_MODE_CNTL */
++	gpu_wr(0xae02, (2u << 4) | (3u << 1));                  /* SP_NC_MODE_CNTL */
++	gpu_wr(0x8602, 3u << 5);                                /* GRAS_NC_MODE_CNTL */
++	gpu_wr(0x0e01, 3u << 21);                               /* UCHE_MODE_CNTL */
++	gpu_wr(0x001f, (1u << 30) | 0xcfffff);                  /* RBBM_INTERFACE_HANG_INT_CNTL */
++	for (uint32_t i = 0; i < 4; i++) {
++		gpu_wr(GBIF_QSB_SIDE0 + i, 0x00071620);
++	}
++	MARK("hwcg\n");
++	hwcg_on();
++	MARK("hwcg on, rbbm_clock_cntl %08x\n", gpu_rd(0x00ae));
+ 
+ 	MARK("cp ring regs\n");
+ 	gpu_wr64(R_CP_SQE_INSTR_BASE, GPU_VA_SQE);
+@@ -1247,15 +1384,38 @@
+ 	ring_w = 0;
+ 	printf("MARBLE GPU: cp: before start rbbm %08x rptr %u secvid_trust %08x\n", gpu_rd(R_RBBM_STATUS),
+ 	    gpu_rd(R_CP_RB_RPTR), gpu_rd(R_SECVID_TRUST_CNTL));
++	/* adreno_hw_init: let the CP reach SMMU context bank 0 (qcom_scm_set_gpu_smmu_aperture(0)) */
++	{
++		struct scm_res ra = scm(SCM_SVC_INFO, SCM_INFO_IS_CALL_AVAIL, 1, 0x02000000u | 0x0cu << 8 | 0x1bu, 0, 0);
++		struct scm_res rb = scm4(0x0c, 0x1b, 4, 0xffff0000u | 0u, 0xffffffffu, 0xffffffffu, 0xffffffffu);
++		/* kgsl set_smmu_lpac_aperture: qcom_scm_kgsl_set_smmu_lpac_aperture(cb), aperture register 1 */
++		struct scm_res rl = scm4(0x0c, 0x1b, 4, 0xffff0000u | 1u << 8 | 1u, 0xffffffffu, 0xffffffffu, 0xffffffffu);
++		printf("MARBLE GPU: cp smmu aperture: available %llx/%llx, set(cb 0) -> %llx/%llx, lpac(cb 1) -> %llx/%llx\n",
++		    (uint64_t)ra.a0, ra.a1, (uint64_t)rb.a0, rb.a1, (uint64_t)rl.a0, rl.a1);
++	}
++	uint32_t exp = 0;
++	PE_parse_boot_argn("marblegpu_exp", &exp, sizeof(exp));
++	if (exp & 1) {
++		/* bisect (cp-8 reset): is it the GMU reacting to the CP? Hold the CM3 in reset first. */
++		gmu_wr(GMU_CM3_SYSRESET, 1);
++		MARK("exp1: cm3 in reset, gx gdscr %08x rbbm %08x\n", rd(gpucc, GPUCC_GX_GDSCR), gpu_rd(R_RBBM_STATUS));
++	}
+ 	MARK("sqe start\n");
+ 	gpu_wr(R_CP_SQE_CNTL, 1);
++	if (exp & 2) {
++		/* bisect: SQE alone, no register access for 2 s */
++		for (int i = 0; i < 20; i++) {
++			delay(100 * 1000);
++			printf("MARBLE GPU: exp2: alive %d ms after sqe start\n", (i + 1) * 100);
++		}
++	}
+ 	MARK("sqe started, rbbm %08x\n", gpu_rd(R_RBBM_STATUS));
+ 
+ 	/* a7xx_cp_init */
+ 	ring_pkt7(CP_THREAD_CONTROL, 1);
+ 	ring_out(1u << 27);
+ 	ring_pkt7(CP_ME_INIT, 7);
+-	ring_out((1u << 0) | (1u << 1) | (1u << 3) | (1u << 6) | (1u << 8));
++	ring_out((1u << 0) | (1u << 1) | (1u << 3) | (1u << 6) | (1u << 8) | (1u << 11) /* DMS off, as kgsl */);
+ 	ring_out(0x00000003);
+ 	ring_out(0x20000000);
+ 	ring_out(0x00000002);
+@@ -1270,7 +1430,12 @@
+ 		smmu_fault_report("after mem write");
+ 		return -1;
+ 	}
+-	/* zap: leave secure mode through the shader TZ authenticated (hw_init) */
++	/* zap: load it now (GPU on, CP initialised), then leave secure mode through it */
++	int z = zap_load(zap_blob, zap_blob_len);
++	printf("MARBLE GPU: zap %s\n", z ? "FAILED" : "accepted by TrustZone");
++	if (z) {
++		return -1;
++	}
+ 	ring_pkt7(CP_SET_SECURE_MODE, 1);
+ 	ring_out(0);
+ 	if (ring_flush_wait("SET_SECURE_MODE 0 (zap)")) {
+@@ -1308,8 +1473,9 @@
+ 	printf("MARBLE GPU: usb log %s\n", sweet_usb_log_ready() ? "ready" : "NOT configured (output may be lost on a hang)");
+ 	printf("MARBLE GPU: firmware zap %u B, gmu %u B, sqe %u B\n", zap_len, gmu_len, sqe_len);
+ 
+-	int z = zap_load(zap, zap_len);
+-	printf("MARBLE GPU: zap %s\n", z ? "FAILED" : "accepted by TrustZone");
++	/* zap: loaded in cp_bringup after ME_INIT with the GPU powered, as kgsl gen7_rb_start / Linux hw_init */
++	zap_blob = zap;
++	zap_blob_len = zap_len;
+ 
+ 	gcc = ml_io_map(GCC_BASE, 0x90000);
+ 	gpucc = ml_io_map(GPUCC_BASE, 0xa000);

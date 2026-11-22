@@ -150,7 +150,7 @@ G0 ─┬─ G1 (커널 Adreno) ── G2 (user client + Mesa) ──┐
 - `marblegpu=1`은 끝나면 CM3를 다시 리셋 (GX는 켜진 채)
 - 다음 (G1 4단계): SQE(`a730_sqe.fw`)를 GPU 메모리에 올리고 CP 시작 → 링버퍼에 NOP + 메모리 쓰기 → zap (`CP_SET_SECURE_MODE`) → GPU용 SMMU 컨텍스트(스트림 0, gfx3d_user)도 필요
 
-### 2026-11-22 — G1 4단계 (XNU 1014): CP 기동 — 진행 중 ⚠️ (`build-local/logs/cp-1..5.log`)
+### 2026-11-22 — G1 4단계 (XNU 1014): CP 기동 — 리셋 문제까지 (1015에서 해결) (`build-local/logs/cp-1..5.log`)
 
 - `xnu/marble-patches/1014-marble-cp-bringup.patch` (1013 위에): GPU 스트림 0을 GMU와 같은 CB 21에 (SMR 22), GPU VA 0x40000000 링 32 KiB / 0x40008000 scratch / 0x40010000 SQE (파일 첫 dword 제외, Linux `adreno_fw_create_bo`), hw_init의 a7xx 필수 부분, CP_SQE_CNTL, `CP_THREAD_CONTROL` + `CP_ME_INIT` (빈 power-up 리스트), `CP_MEM_WRITE` 시험, `CP_SET_SECURE_MODE 0`(zap) 후 재시험. `sweet_usb_log_ready()` 추가: GPU 코드가 USB 로그 연결을 기다리고 `@` 체크포인트마다 60 ms 쉼 (멈춰도 로그가 남게)
 - cp-1/2: 로그 0바이트, 폰 응답 없음 → 원인은 USB 연결 전에 일어난 패닉이었음 (cp-3에서 확인)
@@ -159,4 +159,18 @@ G0 ─┬─ G1 (커널 Adreno) ── G2 (user client + Mesa) ──┐
 - cp-5: SMMU 폴트 없이 SQE 실행 → **`CP_SQE_CNTL = 1` 후 수 ms 안에 폰 전체 리셋** (패닉 로그 없음, USB I/O 에러, Android로 부팅). 폴트 때는 리셋이 없었으니 SQE가 더 진행해서 하드웨어/TZ 리셋을 부른 것으로 보임
   - 후보: 보안 모드(SECVID_TRUST 1) 상태의 CP 접근이 XPU 위반을 일으킴 / Linux hw_init에서 생략한 부분 (CP_PROTECT, hwcg, RBBM_INT_0_MASK, power-up 리스트, LPAC/BV 설정) / 다운스트림 kgsl gen7의 시작 순서 차이
   - 다음: 다운스트림 kgsl `gen7_hw_init` / `gen7_rb_start` / `gen7_gmu` 순서와 비교, Linux hw_init 생략분을 단계적으로 추가하며 재시험
+
+### 2026-11-22 — G1 4단계 완료 (XNU 1015): **GPU가 명령을 실행하고 메모리에 씀** ✅ (`build-local/logs/cp-6..13.log`)
+
+- `xnu/marble-patches/1015-marble-cp-runs.patch` (1014 위에)
+- **리셋 원인 = LPAC SMMU aperture.** 다운스트림 kgsl(`kgsl_iommu.c`)은 `qcom_scm_kgsl_set_smmu_aperture(cb)`와 **`qcom_scm_kgsl_set_smmu_lpac_aperture(cb)`**를 둘 다 부름 (SCM svc MP 0x0c, cmd 0x1b, arg0 = `0xffff0000 | aperture_reg << 8 | cb`, aperture_reg 0 = BR, 1 = LPAC). upstream Linux는 0번만. LPAC aperture를 안 열면 SQE 시작 후 100 ms 안에 PS_HOLD 웜 리셋 (TZ)
+- 지금 구성: GMU 스트림 5 → CB 21, GPU 스트림 0 → **CB 0** (aperture 0), LPAC 스트림 1 → **CB 1** (lpac aperture), 세 CB 모두 같은 페이지 테이블
+- 리셋을 좁힌 과정 (모두 아니었음): GPU DDR 투표(GX_BW_PERF_VOTE bw 6, 유지), kgsl gen7_4_0 레지스터 (CP_CHICKEN_DBG, NC_MODE, GBIF, hang detect — 유지), zap 로드를 ME_INIT 뒤로 (kgsl/Linux 순서, 유지), BR aperture만 (Linux), HWCG 67개 + GMU AO CGC (유지), GMU CM3 리셋 상태에서 SQE 시작 (`marblegpu_exp=1`, 여전히 리셋 → GMU 무관), SQE 시작 후 레지스터 접근 없이 2 초 (`marblegpu_exp=2`, 여전히 리셋 → SQE 자체). Android dmesg의 PMIC PON 로그: `Reset Trigger: PS_HOLD, WARM_RESET`
+- 결과 (cp-13, 실험 플래그 없음):
+  - SQE 시작 `RBBM_STATUS` 0x00c00015 → `CP_ME_INIT` 10 µs (rptr 10/10)
+  - `CP_MEM_WRITE` (보안 모드) → GPU VA 0x40008100 = **0xdeadbeef**
+  - zap: PAS 3단계 0/0 → `CP_SET_SECURE_MODE 0` 30 µs → `RBBM_SECVID_TRUST_CNTL` = 0
+  - `CP_MEM_WRITE` (비보안) → 0x40008200 = **0xcafef00d**
+  - SMMU 폴트 없음
+- 다음: CP 인터럽트/펜스 (GPU 인터럽트를 GIC로), 그다음 G2 (유저 클라이언트 + Mesa freedreno IOKit 백엔드) / G3 (MarbleMetal 프로브 번들)
 
