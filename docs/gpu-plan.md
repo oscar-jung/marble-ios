@@ -125,3 +125,16 @@ G0 ─┬─ G1 (커널 Adreno) ── G2 (user client + Mesa) ──┐
 - 부팅은 그대로 msh까지 진행
 - 다음 (G1 2단계): GMU SMMU 컨텍스트 + GMU 메모리 → 펌웨어 로드 → CM3 리셋 해제 → `FW_INIT_RESULT` 확인 → HFI. 참고: ios-sweet에 `bsd/dev/sweet_rpmh.c`가 있음 (GX 투표 때 참고)
 
+### 2026-11-22 — G1 2단계 (XNU 1012): GMU 펌웨어 부팅 ✅ (`build-local/logs/gmu-1..3.log`)
+
+- `xnu/marble-patches/1012-marble-gmu-boot.patch` (1011 위에): kgsl-smmu GMU 컨텍스트 + GMU 메모리 + Linux a7xx 순서의 GMU 부팅. `marblegpu=1`이면 결과 확인 후 CM3를 다시 리셋, `=2`면 계속 실행
+- **kgsl-smmu** (`0x3da0000`, qsmmu-v500, secure 쪽이 전역 초기화): sCR0 0x002a0406, SMR 24개, CB 22개, 4 KiB 페이지 ×32, OAS 36비트. 부트 체인이 남긴 유효 SMR 없음 → **SMR 23 + CB 21**을 GMU(스트림 5, mask 0x400)에 할당. stage 1 AArch64, 4 KiB 그래뉼, T0SZ 32, 페이지는 normal non-cacheable
+- **GMU 메모리** (연속 18 MiB 한 덩어리): icache VA 0x4000 (16 MiB-16 KiB, Linux와 같음), dummy 0x60000000, log 0x60004000, HFI 0x60008000, debug 0x60400000
+- 시도 3번:
+  1. icache 2 MiB만 매핑 → GMU가 VA **0x300000** 읽기에서 변환 폴트 (fw 헤더 블록에 0x100000/0x200000/0x300000 영역) → Linux처럼 16 MiB로
+  2. icache를 EL0 쓰기 가능(AP=01)으로 매핑 → **0x4000 명령어 페치에서 권한 폴트** (fsynr0 IND+PNU; AArch64는 EL0 쓰기 가능 페이지를 EL1에서 실행 불가) → icache는 Linux `IOMMU_PRIV`처럼 AP=00
+  3. ✅ `FW_INIT_RESULT` = **0x100**, 2.1 ms. GMU 로그 버퍼에 기록 있음 (`00000021 000422e9 00000001`), `GENERAL_9` = 4, SMMU 폴트 없음
+- RSC/PDC: Linux `a6xx_gmu_rpmh_init`의 a7xx 경로 (RSCC `0x3d50000`, PDC `0xb290000`: a7xx는 PDC 시퀀스가 AOP에 있어 시작 주소·enable만). 콜드 부트라 `rpmh_start`는 Linux처럼 생략
+- 부팅 레지스터: FAL 투표, CX_MISC TCM 유지, BOOT_CONFIG 2, HFI 테이블 주소, AHB fence (0x32/0x8a0), CM3_CFG 0x4052, chipid 0x07030200 (A725 0x07030002를 GMU 형식으로), log 주소, GBIF QSB 0x71620 ×4, SYS_BUS/ICACHE/DCACHE_CONFIG 1
+- 다음 (G1 3단계): **HFI** — 큐 테이블 초기화(지금은 0), HFI 시작, GMU에 GX 전원(OOB GPU set) 요청 → GX GDSC/GFX 레일 켜짐 확인 → GPU 레지스터(RBBM) 읽기. 그다음 SQE 로드 + CP 시작 + zap(CP_SET_SECURE_MODE)
+
