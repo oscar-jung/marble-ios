@@ -658,3 +658,13 @@ ios-sweet 패치를 적용한 트리(`xnu-8796.141.3` + 0001–0081 + 1000)를 �
 - ❌ **FIFO 모드 불가**: `GENI_IF_DISABLE_RO` = 1 (부트 체인이 SE4를 GSI 전용으로 설정). SPI 명령을 넣으면 `GENI_STATUS` 0x41(활성)인 채로 끝나지 않음 (touch-4). Linux처럼 `SE_FIFO_IF_DISABLE`(0x2008)을 지우려 하면 **data abort** (HLOS에서 접근 불가, touch-5)
 - → **다음**: QUP GPI DMA (`gpi_dma0` `0x900000`, gpii 12개, ee offset `0x10000`) 드라이버 + **apps SMMU** 스트림 `0x5b6`용 매핑 (kgsl-smmu 때와 같은 방식, Gunyah 아래 apps_smmu 동작 확인 필요). 그 위에서 GENI SPI (GSI 모드: TRE로 config/go/dma 명령) → Goodix Berlin-D 프로토콜(코드는 이미 작성: confirm `0x10000`, 버전 `0x10014`, IC info `0x10070`, 이벤트 폴링)
 
+### 2026-11-22 — 터치 2단계 (XNU 1019): GPI DMA 경로 — 첫 DMA에서 SoC 리셋 ⚠️ (`build-local/logs/gpi-1..4.log`)
+
+- **apps SMMU** (`0x15000000`, 113 SMR / 75 CB, 4 KiB×128 페이지, sCR0 0x220406 = 매칭 안 되는 스트림은 폴트): 부트 체인이 만든 SMR 6개 (0x0e0, 0x4a0, 0x0c0, 0x2800/0x402 디스플레이, 0x000, 0x584/0x11). **GPI 스트림 0x5b6은 등록 안 돼 있음**
+- S2CR **bypass**(type 1)로 0x5b6 등록 → 읽어보니 `0x20000` = **type 2 (fault)**: 하이퍼바이저 쪽 SMMU 에뮬레이션이 bypass를 거부 (gpi-2, 첫 DMA에서 멈춤)
+- 대신 **stage-1 컨텍스트**: 빈 CB 74, 4 KiB 그래뉼 T0SZ 32, 링·버퍼 32 KiB를 IOVA `0x01000000`에 매핑 → SMR 112 = 0x800005b6, S2CR 0x4a (translate, CB 74), CBAR 0x1f34b, SCTLR 0x67 — **받아들여짐**
+- **GPI** (`gpi_dma0` 0x900000, ee offset 0x10000 → Linux처럼 `ee_base = regs − 0x10000`), gpii 2: 인터럽트 마스크, 이벤트 링 ALLOCATE (상태 1) + 컨텍스트, TX/RX 채널 ALLOCATE + 컨텍스트 + scratch (SEID 4, SPI, pair) + START → `tx 0x1020002a rx 0x10200122 ev 0x10110022` (채널 상태 2 = started). SE4는 GPI 모드로 (`DMA_MODE_EN`=1, `GSI_EVENT_EN` 0xf)
+- 첫 전송 (Goodix confirm 쓰기 13 B: CONFIG0 `03000004 0 4 00220001` + GO + DMA TRE): RX 도어벨 OK → **TX 도어벨을 치는 순간 SoC 리셋** (폴트 보고 없음, gpi-4). GPI가 SMMU를 거쳐 TRE를 가져오는 첫 DMA에서 하이퍼바이저/보안 쪽이 리셋하는 것으로 보임
+- 후보: 우리 CB의 VMID(75)/CBAR 형태가 Gunyah의 HLOS stage-2와 맞지 않음, 또는 이 스트림/메모리에 대한 Gunyah 정책(Android는 커널 arm-smmu가 같은 레지스터를 쓰는데 동작함 → Android의 실제 CB 설정과 비교 필요: Android에서 SMMU 레지스터 덤프는 루트가 필요)
+- 기본 부팅은 안전하게: GPI 경로는 `marbletouchgsi=1`일 때만, 아니면 SE4 단계에서 멈춤. 버튼은 그대로 동작 (ui-2)
+

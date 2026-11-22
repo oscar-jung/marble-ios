@@ -1,0 +1,435 @@
+--- a/bsd/dev/marble_touch.c	2026-11-22 14:55:07
++++ b/bsd/dev/marble_touch.c	2026-11-22 14:55:07
+@@ -29,8 +29,12 @@
+ #include <kern/sched_prim.h>
+ #include <machine/machine_routines.h>
+ #include <pexpert/pexpert.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <vm/vm_kern.h>
+ 
+ extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ extern void sweet_hid_touch(int finger, int down, int x, int y);
+ void marble_touch_init(void);
+ extern int sweet_usb_log_ready(void);
+@@ -263,6 +267,7 @@
+ #define SCLK_DIV                4
+ 
+ static vm_offset_t gcc, se;
++static int use_gsi;
+ static uint32_t tx_depth, rx_depth;
+ 
+ static int
+@@ -301,8 +306,9 @@
+ 	 * GPI DMA engine (gpi_dma0 0x900000, apps SMMU stream 0x5b6): not yet.
+ 	 */
+ 	if (mrd(se, 0x64) & 1) {
+-		printf("MARBLE TOUCH: SE4 FIFO interface disabled by firmware (GSI only): GPI DMA needed\n");
+-		return -1;
++		printf("MARBLE TOUCH: SE4 FIFO interface disabled by firmware (GSI only): using GPI DMA\n");
++		use_gsi = 1;
++		return 0;
+ 	}
+ 	/* geni_se_init / io_init / select_fifo_mode */
+ 	mwr(se, SE_GENI_M_IRQ_CLEAR, 0xffffffff);
+@@ -379,6 +385,348 @@
+ 	return -1;
+ }
+ 
++/* ---- apps SMMU (read only): how is the GPI stream 0x5b6 routed? ---- */
++
++#define APPS_SMMU_PA    0x15000000u
++#define GPI_SID         0x5b6u
++
++static void
++apps_smmu_probe(void)
++{
++	vm_offset_t sm = ml_io_map(APPS_SMMU_PA, 0x100000);
++	uint32_t idr0 = mrd(sm, 0x20), idr1 = mrd(sm, 0x24), idr2 = mrd(sm, 0x28);
++	uint32_t nsmr = idr0 & 0xff, ncb = idr1 & 0xff, pg = (idr1 & (1u << 31)) ? 0x10000 : 0x1000;
++	uint32_t numpage = 1u << (((idr1 >> 28) & 7) + 1);
++	printf("MARBLE TOUCH: apps smmu scr0 %#x idr0 %#x idr1 %#x idr2 %#x: %u smr, %u cb, page %#x x %u\n",
++	    mrd(sm, 0), idr0, idr1, idr2, nsmr, ncb, pg, numpage);
++	if (nsmr > 128 || ncb > 128) {
++		return;
++	}
++	int used = 0;
++	for (uint32_t i = 0; i < nsmr; i++) {
++		uint32_t smr = mrd(sm, 0x800 + 4 * i), s2cr = mrd(sm, 0xc00 + 4 * i);
++		if (!(smr & (1u << 31))) {
++			continue;
++		}
++		used++;
++		uint32_t id = smr & 0xffff, mask = (smr >> 16) & 0x7fff;
++		int match = ((GPI_SID ^ id) & ~mask & 0x7fff) == 0;
++		if (match || used <= 12) {
++			uint32_t cbn = s2cr & 0xff;
++			vm_offset_t cb = sm + (vm_offset_t)pg * numpage + (vm_offset_t)pg * cbn;
++			printf("MARBLE TOUCH: apps smr %3u id %#06x mask %#06x s2cr %#x (type %u cb %u)%s cb sctlr %#x ttbr0 %#llx\n",
++			    i, id, mask, s2cr, (s2cr >> 16) & 3, cbn, match ? " <- GPI" : "",
++			    ((s2cr >> 16) & 3) == 0 ? mrd(cb, 0) : 0, ((s2cr >> 16) & 3) == 0 ? *(volatile uint64_t *)(cb + 0x20) : 0);
++		}
++	}
++	printf("MARBLE TOUCH: apps smmu: %d valid SMRs\n", used);
++}
++
++/* ---- GPI DMA (QUP0 GSI) for SE4: Linux drivers/dma/qcom/gpi.c, spi-geni-qcom.c GSI path ---- */
++
++/*
++ * SE4's FIFO interface is disabled by the boot chain (GSI only), so SPI goes
++ * through the QUP0 GPI engine (gpi_dma0 0x900000, ee offset 0x10000: Linux
++ * ee_base = regs - 0x10000). One gpii (HLOS may use 1..6, gpii-mask 0x7e),
++ * channel 0 TX / 1 RX, one event ring. GPI masters through the apps SMMU as
++ * stream 0x5b6, unrouted at boot with unmatched-stream faults on (sCR0
++ * USFCFG): a free SMR + S2CR of type bypass lets it use physical addresses.
++ * Rings and buffers are one physically contiguous block, kept coherent with
++ * cache cleans (CPU writes) and clean+invalidate (device writes).
++ */
++#define GPI_PA          0x00900000u
++#define GPI_SIZE        0x60000u
++#define GPI_EE_OFF      0x10000u
++#define GPII            2u
++#define GPI_SEID        4u
++#define GPI_PROTO_SPI   1u
++#define RING_EL         16u
++#define CH_N            64u             /* TREs per channel ring */
++#define EV_N            256u            /* CHAN_TRES << ev_factor 2 */
++#define GB_EV           0x0000u         /* 4 KiB */
++#define GB_TX           0x1000u         /* 1 KiB */
++#define GB_RX           0x2000u
++#define GB_TXBUF        0x3000u
++#define GB_RXBUF        0x4000u
++#define GB_L1           0x8000u         /* apps SMMU stage-1 tables for the block */
++#define GB_L2           0x9000u
++#define GB_L3           0xa000u
++#define GB_MAPPED       0x8000u         /* rings + buffers, mapped at GB_IOVA */
++#define GB_SIZE         0x10000u
++#define GB_IOVA         0x01000000u
++
++static vm_offset_t gpi, gb, apps_cb;
++static uint64_t gb_pa, gb_dev;          /* physical; address the GPI uses (IOVA) */
++static uint32_t tx_wp, rx_wp, ev_rp;    /* element indices */
++
++#define GR(off)         ((off) - GPI_EE_OFF)
++#define CH_CTX(k)       GR(0x20000u + 0x4000u * GPII + 0x80u * (k))
++#define CH_DB(k)        GR(0x22000u + 0x4000u * GPII + 0x8u * (k))
++#define CH_CMD          GR(0x23008u + 0x4000u * GPII)
++#define EV_CTX          GR(0x21000u + 0x4000u * GPII)
++#define EV_DB           GR(0x22100u + 0x4000u * GPII)
++#define EV_CMD          GR(0x23010u + 0x4000u * GPII)
++#define CH_SCRATCH(k, i) GR(0x20060u + 0x4000u * GPII + 0x80u * (k) + 4u * (i))
++#define CH_QOS(k)       GR(0x2005cu + 0x4000u * GPII + 0x80u * (k))
++#define GPII_CTX(o)     GR((o) + 0x4000u * GPII)
++
++/*
++ * Route the GPI stream through a stage-1 context of its own: S2CR bypass is
++ * refused (gpi-2: the hypervisor's SMMU reads it back as type 2, fault, and
++ * the first DMA hung the SoC). One free context bank, AArch64 4 KiB granule,
++ * T0SZ 32, the block's first GB_MAPPED bytes at GB_IOVA, normal non-cacheable.
++ */
++static int
++apps_smmu_ctx(uint32_t sid)
++{
++	vm_offset_t sm = ml_io_map(APPS_SMMU_PA, 0x100000);
++	uint32_t idr0 = mrd(sm, 0x20), idr1 = mrd(sm, 0x24), idr2 = mrd(sm, 0x28);
++	uint32_t nsmr = idr0 & 0xff, ncb = idr1 & 0xff, oas = (idr2 >> 4) & 0xf;
++	uint32_t pg = (idr1 & (1u << 31)) ? 0x10000 : 0x1000, numpage = 1u << (((idr1 >> 28) & 7) + 1);
++	vm_offset_t gr1 = sm + pg, cbs = sm + (vm_offset_t)pg * numpage;
++	uint8_t used[256] = { 0 };
++	int freei = -1;
++	for (int i = (int)nsmr - 1; i >= 0; i--) {
++		uint32_t smr = mrd(sm, 0x800 + 4 * (uint32_t)i), s2cr = mrd(sm, 0xc00 + 4 * (uint32_t)i);
++		if (smr & (1u << 31)) {
++			used[s2cr & 0xff] = 1;
++		} else if (freei < 0) {
++			freei = i;
++		}
++	}
++	int cbn = -1;
++	for (int n = (int)ncb - 1; n >= 0 && cbn < 0; n--) {
++		if (!used[n] && !(mrd(cbs + (vm_offset_t)pg * (uint32_t)n, 0) & 1)) {
++			cbn = n;
++		}
++	}
++	if (freei < 0 || cbn < 0) {
++		printf("MARBLE TOUCH: apps smmu: no free smr/cb (%d/%d)\n", freei, cbn);
++		return -1;
++	}
++	/* page tables: L1[0] -> L2, L2[GB_IOVA >> 21] -> L3, L3[i] -> block page i */
++	volatile uint64_t *l1 = (volatile uint64_t *)(gb + GB_L1), *l2 = (volatile uint64_t *)(gb + GB_L2);
++	volatile uint64_t *l3 = (volatile uint64_t *)(gb + GB_L3);
++	l1[(GB_IOVA >> 30) & 3] = (gb_pa + GB_L2) | 3;
++	l2[(GB_IOVA >> 21) & 0x1ff] = (gb_pa + GB_L3) | 3;
++	for (uint32_t o = 0; o < GB_MAPPED; o += 0x1000) {
++		l3[((GB_IOVA + o) >> 12) & 0x1ff] = (gb_pa + o) | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | (2ULL << 2) | 3;
++	}
++	CleanPoC_DcacheRegion(gb, GB_SIZE);
++	vm_offset_t cb = cbs + (vm_offset_t)pg * (uint32_t)cbn;
++	mwr(cb, 0x00, 0);
++	mwr(cb, 0x58, mrd(cb, 0x58));
++	mwr(cb, 0x10, (7u << 15) | (oas > 5 ? 5 : oas));
++	*(volatile uint64_t *)(cb + 0x20) = gb_pa + GB_L1;
++	__builtin_arm_dsb(0xf);
++	mwr(cb, 0x30, (1u << 23) | (3u << 12) | (1u << 10) | (1u << 8) | 32u);
++	mwr(cb, 0x38, 0xff | 0x04 << 8 | 0x44 << 16);
++	mwr(gr1, 0x800 + 4 * (uint32_t)cbn, 1);                                /* CBA2R: VA64 */
++	mwr(gr1, 0x000 + 4 * (uint32_t)cbn, (1u << 16) | (3u << 8) | (0xfu << 12) | (uint32_t)(cbn + 1));
++	mwr(sm, 0x64, (uint32_t)(cbn + 1));                                    /* TLBIVMID */
++	mwr(sm, 0x70, 0);
++	for (int i = 0; i < 10000 && (mrd(sm, 0x74) & 1); i++) {
++		delay(1);
++	}
++	mwr(cb, 0x00, (1u << 6) | (1u << 5) | (1u << 2) | (1u << 1) | 1u);
++	mwr(sm, 0xc00 + 4 * (uint32_t)freei, (uint32_t)cbn);                  /* S2CR: translate */
++	mwr(sm, 0x800 + 4 * (uint32_t)freei, (1u << 31) | sid);
++	gb_dev = GB_IOVA;
++	printf("MARBLE TOUCH: apps smmu: stream %#x -> smr %d (%#x, s2cr %#x) -> cb %d: cbar %#x sctlr %#x tcr %#x ttbr0 %#llx\n",
++	    sid, freei, mrd(sm, 0x800 + 4 * (uint32_t)freei), mrd(sm, 0xc00 + 4 * (uint32_t)freei), cbn,
++	    mrd(gr1, 4 * (uint32_t)cbn), mrd(cb, 0), mrd(cb, 0x30), *(volatile uint64_t *)(cb + 0x20));
++	apps_cb = cb;
++	return ((mrd(sm, 0xc00 + 4 * (uint32_t)freei) >> 16) & 3) == 0 ? 0 : -1;
++}
++
++static int
++gpi_wait_state(uint32_t ctx_off, uint32_t want, const char *what)
++{
++	for (int i = 0; i < 100000; i++) {
++		uint32_t st = (mrd(gpi, ctx_off) >> 20) & 0xf;
++		if (st == want) {
++			return 0;
++		}
++		delay(10);
++	}
++	printf("MARBLE TOUCH: gpi %s: state %u, want %u (ctx0 %#x, glob irq %#x, err log %#x)\n", what,
++	    (mrd(gpi, ctx_off) >> 20) & 0xf, want, mrd(gpi, ctx_off), mrd(gpi, GPII_CTX(0x23100u)),
++	    mrd(gpi, GPII_CTX(0x23200u)));
++	return -1;
++}
++
++static void
++gpi_ring_ctx(uint32_t ctx, uint32_t cfg0, uint32_t off, uint32_t len)
++{
++	mwr(gpi, ctx + 0x0, cfg0);
++	mwr(gpi, ctx + 0x4, len);
++	mwr(gpi, ctx + 0x8, (uint32_t)(gb_dev + off));
++	mwr(gpi, ctx + 0xc, (uint32_t)((gb_dev + off) >> 32));
++}
++
++static int
++gpi_up(void)
++{
++	if (kmem_alloc_contig(kernel_map, &gb, GB_SIZE, 0xfff, 0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT,
++	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return -1;
++	}
++	gb_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)gb));
++	if (apps_smmu_ctx(GPI_SID)) {
++		printf("MARBLE TOUCH: apps smmu context not accepted, stopping before any DMA\n");
++		return -1;
++	}
++	gpi = ml_io_map(GPI_PA, GPI_SIZE);
++	uint32_t s_tx = mrd(gpi, CH_CTX(0)), s_rx = mrd(gpi, CH_CTX(1)), s_ev = mrd(gpi, EV_CTX);
++	printf("MARBLE TOUCH: gpi gpii %u: ch0 ctx %#x ch1 ctx %#x ev ctx %#x, memory %#llx\n", GPII, s_tx, s_rx, s_ev, gb_pa);
++	if (((s_tx | s_rx | s_ev) >> 20) & 0xf) {
++		printf("MARBLE TOUCH: gpii %u in use, stopping\n", GPII);
++		return -1;
++	}
++	/* gpi_config_interrupts (we poll; the lines stay masked at the GIC) */
++	mwr(gpi, GPII_CTX(0x23088u), 0x4f);     /* TYPE_IRQ_MSK: general, ieob, glob, ev ctrl, ch ctrl */
++	mwr(gpi, GPII_CTX(0x230b8u), 1);
++	mwr(gpi, GPII_CTX(0x23098u), 3);
++	mwr(gpi, GPII_CTX(0x2309cu), 1);
++	mwr(gpi, GPII_CTX(0x23108u), 0xf);
++	mwr(gpi, GPII_CTX(0x23120u), 0xf);
++	mwr(gpi, GPII_CTX(0x23188u), 0);
++	mwr(gpi, GPII_CTX(0x2318cu), 0);
++	mwr(gpi, GPII_CTX(0x23400u), 0);
++	mwr(gpi, GPII_CTX(0x23404u), 0);
++	mwr(gpi, GPII_CTX(0x23180u), 1);
++	mwr(gpi, GPII_CTX(0x23200u), 0);
++	/* event ring */
++	mwr(gpi, EV_CMD, 0u << 24);             /* ALLOCATE */
++	if (gpi_wait_state(EV_CTX, 1, "ev alloc")) {
++		return -1;
++	}
++	gpi_ring_ctx(EV_CTX, RING_EL << 24 | 1u << 16 | 2u, GB_EV, EV_N * RING_EL);
++	mwr(gpi, EV_DB + 4, (uint32_t)((gb_dev + GB_EV) >> 32));
++	mwr(gpi, EV_CTX + 0x20, 0);
++	mwr(gpi, EV_CTX + 0x28, 0);
++	mwr(gpi, EV_CTX + 0x2c, 0);
++	mwr(gpi, EV_CTX + 0x30, 0);
++	mwr(gpi, EV_CTX + 0x34, 0);
++	CleanPoC_DcacheRegion(gb, GB_SIZE);
++	mwr(gpi, EV_DB, (uint32_t)(gb_dev + GB_EV + (EV_N - 1) * RING_EL));
++	ev_rp = 0;
++	/* channels: 0 TX (dir out), 1 RX (dir in) */
++	for (uint32_t k = 0; k < 2; k++) {
++		mwr(gpi, CH_CMD, 0u << 24 | k);  /* ALLOCATE */
++		if (gpi_wait_state(CH_CTX(k), 1, k ? "rx alloc" : "tx alloc")) {
++			return -1;
++		}
++		gpi_ring_ctx(CH_CTX(k), RING_EL << 24 | (k ? 0u : 1u) << 3 | 2u, k ? GB_RX : GB_TX, CH_N * RING_EL);
++		mwr(gpi, CH_DB(k) + 4, (uint32_t)((gb_dev + (k ? GB_RX : GB_TX)) >> 32));
++		mwr(gpi, CH_SCRATCH(k, 0), (k ? 0u : 1u) << 16 | GPI_PROTO_SPI << 4 | GPI_SEID);
++		mwr(gpi, CH_SCRATCH(k, 1), 0);
++		mwr(gpi, CH_SCRATCH(k, 2), 0);
++		mwr(gpi, CH_SCRATCH(k, 3), 0);
++		mwr(gpi, CH_QOS(k), 1);
++	}
++	for (uint32_t k = 0; k < 2; k++) {
++		mwr(gpi, CH_CMD, 1u << 24 | k);  /* START */
++		if (gpi_wait_state(CH_CTX(k), 2, k ? "rx start" : "tx start")) {
++			return -1;
++		}
++	}
++	tx_wp = rx_wp = 0;
++	/* SE4 into GPI mode (geni_se_select_gpi_mode) */
++	mwr(se, SE_GENI_M_IRQ_CLEAR, 0xffffffff);
++	mwr(se, SE_GENI_S_IRQ_CLEAR, 0xffffffff);
++	mwr(se, SE_IRQ_EN, 0);
++	mwr(se, SE_GENI_M_IRQ_EN, mrd(se, SE_GENI_M_IRQ_EN) & ~((1u << 0) | (1u << 30) | (1u << 26) | (1u << 27)));
++	mwr(se, SE_GENI_DMA_MODE_EN, 1);
++	mwr(se, SE_GSI_EVENT_EN, mrd(se, SE_GSI_EVENT_EN) | 0xf);
++	printf("MARBLE TOUCH: gpi up: tx %#x rx %#x ev %#x\n", mrd(gpi, CH_CTX(0)), mrd(gpi, CH_CTX(1)), mrd(gpi, EV_CTX));
++	return 0;
++}
++
++static void
++tre_put(uint32_t ring_off, uint32_t *wp, uint32_t d0, uint32_t d1, uint32_t d2, uint32_t d3)
++{
++	volatile uint32_t *t = (volatile uint32_t *)(gb + ring_off + *wp * RING_EL);
++	t[0] = d0;
++	t[1] = d1;
++	t[2] = d2;
++	t[3] = d3;
++	*wp = (*wp + 1) % CH_N;
++}
++
++static uint32_t
++ring_idx(uint32_t ctx, uint32_t ring_off)
++{
++	uint64_t rp = mrd(gpi, ctx + 0x10) | (uint64_t)mrd(gpi, ctx + 0x14) << 32;
++	return (uint32_t)((rp - (gb_dev + ring_off)) / RING_EL);
++}
++
++/* SPI over GSI: TX ring CONFIG0 + GO + DMA, RX ring DMA; wait for both channels to consume them. */
++static int
++spi_gsi_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
++{
++	if (len > 0x800) {
++		return -1;
++	}
++	memcpy((void *)(gb + GB_TXBUF), tx, len);
++	CleanPoC_DcacheRegion(gb + GB_TXBUF, 0x800);
++	if (rx) {
++		FlushPoC_DcacheRegion(gb + GB_RXBUF, 0x800);
++		tre_put(GB_RX, &rx_wp, (uint32_t)(gb_dev + GB_RXBUF), (uint32_t)((gb_dev + GB_RXBUF) >> 32), len,
++		    0x10u << 16 | (1u << 9));
++	}
++	/* CONFIG0: word 8 (len 4), CPOL/CPHA 0, pack; clock XO (src 0) / SCLK_DIV */
++	tre_put(GB_TX, &tx_wp, 4u | (1u << 24) | (1u << 25), 0, SCLK_DIV, 0x22u << 16 | 1u /* chain */);
++	/* GO: cmd duplex (3) or tx (1), cs 0, rx_len */
++	tre_put(GB_TX, &tx_wp, rx ? 3u : 1u, 0, rx ? len : 0, 0x20u << 16 | 1u /* chain */ | (rx ? 1u << 11 : 0));
++	tre_put(GB_TX, &tx_wp, (uint32_t)(gb_dev + GB_TXBUF), (uint32_t)((gb_dev + GB_TXBUF) >> 32), len,
++	    0x10u << 16 | (1u << 9));
++	CleanPoC_DcacheRegion(gb + GB_TX, 0x2000);
++	static int first = 1;
++	if (first) {
++		const volatile uint32_t *t = (const volatile uint32_t *)(gb + GB_TX);
++		TMARK("first gsi xfer len %u: tx tre0 %08x %08x %08x %08x, ring db rx\n", len, t[0], t[1], t[2], t[3]);
++	}
++	if (rx) {
++		mwr(gpi, CH_DB(1), (uint32_t)(gb_dev + GB_RX + rx_wp * RING_EL));
++	}
++	if (first) {
++		TMARK("ring db tx (rx rp %u)\n", ring_idx(CH_CTX(1), GB_RX));
++	}
++	mwr(gpi, CH_DB(0), (uint32_t)(gb_dev + GB_TX + tx_wp * RING_EL));
++	if (first) {
++		TMARK("doorbells rung: tx rp %u rx rp %u, ch0 %#x, fsr %#x\n", ring_idx(CH_CTX(0), GB_TX),
++		    ring_idx(CH_CTX(1), GB_RX), mrd(gpi, CH_CTX(0)), mrd(apps_cb, 0x58));
++		first = 0;
++	}
++	int ok = 0;
++	for (int i = 0; i < 100000 && !ok; i++) {
++		ok = ring_idx(CH_CTX(0), GB_TX) == tx_wp && (!rx || ring_idx(CH_CTX(1), GB_RX) == rx_wp);
++		if (!ok) {
++			delay(2);
++		}
++	}
++	/* give consumed events back */
++	uint32_t evp = (uint32_t)((mrd(gpi, EV_CTX + 0x10) | (uint64_t)mrd(gpi, EV_CTX + 0x14) << 32) - (gb_dev + GB_EV)) / RING_EL;
++	if (evp != ev_rp) {
++		ev_rp = evp;
++		mwr(gpi, EV_DB, (uint32_t)(gb_dev + GB_EV + ((ev_rp + EV_N - 1) % EV_N) * RING_EL));
++	}
++	if (!ok) {
++		printf("MARBLE TOUCH: gsi xfer timeout len %u: tx rp %u/%u rx rp %u/%u, ch0 %#x ch1 %#x ev rp %u, err %#x glob %#x geni %#x\n",
++		    len, ring_idx(CH_CTX(0), GB_TX), tx_wp, ring_idx(CH_CTX(1), GB_RX), rx_wp, mrd(gpi, CH_CTX(0)),
++		    mrd(gpi, CH_CTX(1)), evp, mrd(gpi, GPII_CTX(0x23200u)), mrd(gpi, GPII_CTX(0x23100u)), mrd(se, 0x40));
++		printf("MARBLE TOUCH: apps smmu cb fsr %#x far %#llx fsynr0 %#x\n", mrd(apps_cb, 0x58),
++		    *(volatile uint64_t *)(apps_cb + 0x60), mrd(apps_cb, 0x68));
++		return -1;
++	}
++	if (rx) {
++		FlushPoC_DcacheRegion(gb + GB_RXBUF, 0x800);
++		memcpy(rx, (const void *)(gb + GB_RXBUF), len);
++	}
++	return 0;
++}
++
+ /* ---- 5. Goodix Berlin-D ---- */
+ 
+ static uint8_t sbuf[1200], rbuf[1200];
+@@ -396,7 +744,7 @@
+ 	for (uint32_t i = 0; i < n; i++) {
+ 		sbuf[8 + i] = 0;
+ 	}
+-	if (spi_xfer(sbuf, rbuf, n + 8)) {
++	if ((use_gsi ? spi_gsi_xfer(sbuf, rbuf, n + 8) : spi_xfer(sbuf, rbuf, n + 8))) {
+ 		return -1;
+ 	}
+ 	for (uint32_t i = 0; i < n; i++) {
+@@ -417,7 +765,7 @@
+ 	for (uint32_t i = 0; i < n; i++) {
+ 		sbuf[5 + i] = in[i];
+ 	}
+-	return spi_xfer(sbuf, NULL, n + 5);
++	return use_gsi ? spi_gsi_xfer(sbuf, NULL, n + 5) : spi_xfer(sbuf, NULL, n + 5);
+ }
+ 
+ static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+@@ -475,6 +823,7 @@
+ 	return touch_addr ? 0 : -1;
+ }
+ 
++
+ static void
+ touch_thread(void *arg, wait_result_t res)
+ {
+@@ -505,6 +854,24 @@
+ 		printf("MARBLE TOUCH: SE4 not usable, stopping\n");
+ 		return;
+ 	}
++	if (use_gsi) {
++		/*
++		 * gpi-3/4: the GPI comes up, but its first DMA through the apps SMMU
++		 * context (descriptor fetch after the TX doorbell) resets the SoC with
++		 * no fault reported (hypervisor / secure side). Off unless asked.
++		 */
++		uint32_t gsi_ok = 0;
++		if (!PE_parse_boot_argn("marbletouchgsi", &gsi_ok, sizeof(gsi_ok)) || !gsi_ok) {
++			printf("MARBLE TOUCH: SE4 needs GPI DMA, which resets the SoC so far (gpi-4); boot-arg marbletouchgsi=1 to try. Stopping\n");
++			return;
++		}
++		TMARK("apps smmu + gpi\n");
++		apps_smmu_probe();
++		if (gpi_up()) {
++			printf("MARBLE TOUCH: GPI not usable, stopping\n");
++			return;
++		}
++	}
+ 	msleep_(10);
+ 	gpio_out(GP_RST, 1);
+ 	msleep_(10);
