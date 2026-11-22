@@ -191,6 +191,23 @@ GPU_REPLAY ?= ../build-local/g4/tri.mrpl
 xnu-gpudraw:
 	$(MAKE) xnu ADT_FLAGS="--ufs --gpu-fw $(GPU_FW) --gpu-replay $(GPU_REPLAY)" \
 		XNU_CMDLINE="$(XNU_CMDLINE) ufsrw=1 rootrw=1 launchdsuffix=msh marblegpu=1 rd=ufsroot0 ufsroot=ios"
+.PHONY: xnu-gpusvc
+# G5 R1: GPU service for user space. Full launchd boot (dynamic binaries do
+# not run under msh) with marblegpu=2 (GMU stays up) and marblemetal=1
+# (MarbleAccelerator, 'marb' client). backboardd loads MarbleMetal.bundle,
+# which replays GPU_SVC_CAPTURE (bundled as gpu.mrpl) through the service and
+# logs "MARBLE GPU USER: gpusubmit: ..." to the kernel log.
+GPU_SVC_CAPTURE ?= ../build-local/g4/tds4f.mrpl
+xnu-gpusvc:
+	$(MAKE) -C ../userland/marblemetal
+	rm -rf $(INSTALL_DIR)
+	mkdir -p $(INSTALL_DIR)/System/Library/Extensions
+	cp -R ../userland/marblemetal/out/MarbleMetal.bundle $(INSTALL_DIR)/System/Library/Extensions/
+	cp $(GPU_SVC_CAPTURE) $(INSTALL_DIR)/System/Library/Extensions/MarbleMetal.bundle/gpu.mrpl
+	codesign -f -s - -i org.marble.MarbleMetal $(INSTALL_DIR)/System/Library/Extensions/MarbleMetal.bundle
+	$(MAKE) xnu ADT_FLAGS="--ufs --gpu-fw $(GPU_FW) --install $(INSTALL_DIR)" \
+		XNU_CMDLINE="$(XNU_CMDLINE) ufsrw=1 rootrw=1 marblegpu=2 marblemetal=1 unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 -noprogress rd=ufsroot0 ufsroot=ios"
+
 .PHONY: xnu-ui
 # Apple launchd + iOS UI with CoreAnimation's software renderer (no Metal
 # probe). Needs build-local/ipsw/dt/d22ap.adt for /product (see

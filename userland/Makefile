@@ -8,7 +8,14 @@ CFLAGS  := -target arm64-apple-ios16.0 -isysroot /dev/null -ffreestanding -fno-b
            -fno-stack-protector -fno-stack-check -O2 -Wall -Wextra -Werror -Wno-unused-parameter
 LDFLAGS := -arch arm64 -static -e _start -platform_version ios 16.0 16.0
 
-all: out/msh
+all: out/msh out/gpusubmit
+
+# G5 R1 test tool (dynamic iOS binary: IOKit user client 'marb')
+out/gpusubmit: gpusubmit.c Makefile
+	@mkdir -p out
+	xcrun --sdk iphoneos clang -arch arm64 -miphoneos-version-min=16.0 -Wall -Werror \
+		-framework IOKit -framework CoreFoundation -o $@ gpusubmit.c
+	codesign -f -s - -i org.marble.gpusubmit $@
 
 out/msh: msh.c Makefile
 	@mkdir -p out

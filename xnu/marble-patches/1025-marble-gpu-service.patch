@@ -1,0 +1,421 @@
+marble: GPU service for user space (G5 R1)
+
+marble_gpu.c: buffer objects (contiguous, mapped into the GPU address
+space at a bump address or a fixed one, own page-table pool, CB0/CB1 TLB
+invalidate), submit (IBs + CP_WAIT_FOR_IDLE + fence write), wait.
+Enabled with marblegpu=2. MarbleAccelerator: user client type 'marb'
+(info, bo_new, submit, wait, log; BOs mapped with clientMemoryForType).
+The task mapping is cacheable, so BOs are cleaned/invalidated around
+submit and wait.
+
+--- a/bsd/dev/marble_gpu.c	2026-11-22 21:10:54
++++ b/bsd/dev/marble_gpu.c	2026-11-22 21:10:54
+@@ -1387,8 +1387,234 @@
+ 		}
+ 	}
+ 	return r;
++}
++
++/*
++ * GPU service for user space (docs/gpu-plan.md G5 R1), used by the
++ * MarbleAccelerator 'marb' user client. After bring-up (marblegpu=2 keeps
++ * the GMU running) user space can:
++ *   - allocate buffer objects: physically contiguous, zeroed, mapped into
++ *     the GPU address space (normal non-cacheable, user RW) at the next free
++ *     address from GPU_VA_BO_BASE, or at a fixed address (capture replay);
++ *     the user client maps the same pages write-combined into the task;
++ *   - submit command streams: CP_INDIRECT_BUFFER per IB, CP_WAIT_FOR_IDLE,
++ *     then CP_MEM_WRITE of a sequence number to the fence word;
++ *   - wait for a sequence number.
++ * Callers serialize (the user client holds a lock).
++ */
++#define GPU_TBL_PAGES		64u
++#define GPU_VA_BO_BASE		0x80000000ull
++#define GPU_VA_BO_END		0xc0000000ull
++#define GPU_FENCE_OFF		0x800u
++#define GPU_BO_MAX		256u
++#define CB_TLBIALL		0x618
++#define CB_TLBSYNC		0x7f0
++#define CB_TLBSTATUS		0x7f4
++
++static int gpu_ready;
++static vm_offset_t tbl_pool;
++static uint64_t tbl_pool_pa;
++static unsigned tbl_used;
++static uint64_t *own_l2[4];             /* L2 tables we created, by L1 index */
++static uint64_t bo_next = GPU_VA_BO_BASE;
++static uint32_t fence_seq;
++static struct { uint64_t va, pa, size; vm_offset_t kva; } bos[GPU_BO_MAX];
++static unsigned nbos;
++
++static uint64_t *
++tbl_new(uint64_t *pa)
++{
++	if (tbl_used >= GPU_TBL_PAGES) {
++		return NULL;
++	}
++	*pa = tbl_pool_pa + 0x1000ull * tbl_used;
++	return (uint64_t *)(tbl_pool + 0x1000 * tbl_used++);
++}
++
++/* map [va, va+size) -> pa, normal non-cacheable, RW at any EL */
++static int
++gpu_map(uint64_t va, uint64_t pa, uint64_t size)
++{
++	uint64_t *l1 = (uint64_t *)(gm + GM_L1);
++	static uint64_t *l3_of[4][512];
++	for (uint64_t o = 0; o < size; o += 0x1000) {
++		uint64_t v = va + o;
++		uint32_t i1 = (uint32_t)(v >> 30), i2 = (uint32_t)(v >> 21) & 0x1ff;
++		if (i1 > 3) {
++			return -1;
++		}
++		if (!own_l2[i1]) {
++			if (l1[i1] & 1) {
++				return -1;      /* region owned by the GMU/ring setup or the boot replay */
++			}
++			uint64_t tpa;
++			if (!(own_l2[i1] = tbl_new(&tpa))) {
++				return -1;
++			}
++			l1[i1] = tpa | 3;
++		}
++		if (!l3_of[i1][i2]) {
++			uint64_t tpa;
++			if (!(l3_of[i1][i2] = tbl_new(&tpa))) {
++				return -1;
++			}
++			own_l2[i1][i2] = tpa | 3;
++		}
++		l3_of[i1][i2][(v >> 12) & 0x1ff] = (pa + o) | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | (2ULL << 2) | 3;
++	}
++	CleanPoC_DcacheRegion(tbl_pool, GPU_TBL_PAGES * 0x1000);
++	CleanPoC_DcacheRegion(gm + GM_L1, 0x1000);
++	for (int n = 0; n < 2; n++) {           /* GPU (CB 0) and LPAC (CB 1) share the tables */
++		vm_offset_t cb = smmu_cb + (vm_offset_t)n * smmu_pgsize;
++		wr(cb, CB_TLBIALL, 0);
++		wr(cb, CB_TLBSYNC, 0);
++		(void)poll(cb, CB_TLBSTATUS, 1, 0, 10000);
++	}
++	return 0;
++}
++
++int marble_gpu_ready(void);
++int marble_gpu_bo_new(uint64_t size, uint64_t fixed_va, unsigned *handle, uint64_t *va);
++int marble_gpu_bo_info(unsigned handle, vm_offset_t *kva, uint64_t *size, uint64_t *va);
++int marble_gpu_submit(const uint64_t *ib_va, const uint32_t *ib_dw, unsigned n, uint32_t *seqno);
++int marble_gpu_wait(uint32_t seqno, unsigned timeout_ms);
++
++int
++marble_gpu_ready(void)
++{
++	return gpu_ready;
++}
++
++int
++marble_gpu_bo_new(uint64_t size, uint64_t fixed_va, unsigned *handle, uint64_t *va)
++{
++	if (!gpu_ready || nbos >= GPU_BO_MAX || !size || size > 0x4000000) {
++		return -1;
++	}
++	size = (size + 0xfff) & ~0xfffULL;
++	uint64_t v = fixed_va;
++	if (!v) {
++		v = (bo_next + 0xffff) & ~0xffffULL;
++		if (v + size > GPU_VA_BO_END) {
++			return -1;
++		}
++	} else if ((v & 0xfff) || v + size > (1ULL << 32)) {
++		return -1;
++	}
++	vm_offset_t k;
++	if (kmem_alloc_contig(kernel_map, &k, size, 0xfff, 0, 0, KMA_DATA | KMA_ZERO | KMA_PERMANENT,
++	    VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		return -1;
++	}
++	uint64_t pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)k));
++	FlushPoC_DcacheRegion(k, size);         /* user and GPU see it uncached */
++	if (gpu_map(v, pa, size)) {
++		printf("MARBLE GPU: bo: cannot map %llx+%llx\n", v, size);
++		return -1;
++	}
++	if (!fixed_va) {
++		bo_next = v + size;
++	}
++	bos[nbos].va = v;
++	bos[nbos].pa = pa;
++	bos[nbos].size = size;
++	bos[nbos].kva = k;
++	*handle = nbos++;
++	*va = v;
++	return 0;
+ }
+ 
++int
++marble_gpu_bo_info(unsigned handle, vm_offset_t *kva, uint64_t *size, uint64_t *va)
++{
++	if (handle >= nbos) {
++		return -1;
++	}
++	*kva = bos[handle].kva;
++	*size = bos[handle].size;
++	*va = bos[handle].va;
++	return 0;
++}
++
++int
++marble_gpu_submit(const uint64_t *ib_va, const uint32_t *ib_dw, unsigned n, uint32_t *seqno)
++{
++	if (!gpu_ready || n == 0 || n > 64) {
++		return -1;
++	}
++	/* room in the ring: 4 dwords per IB + wait-for-idle + fence write */
++	uint32_t need = 4 * n + 1 + 4 + 8;
++	for (int t = 0; t < 100000; t++) {
++		uint32_t rptr = gpu_rd(R_CP_RB_RPTR);
++		if (((rptr + RING_DW - ring_w - 1) % RING_DW) >= need) {
++			break;
++		}
++		delay(10);
++	}
++	/*
++	 * The task's mapping of a BO is cacheable (the write-combine request in
++	 * clientMemoryForType is not applied): clean+invalidate every BO through
++	 * the kernel alias (the data cache is physically tagged) so the GPU sees
++	 * what user space wrote (gpusvc-4: the CP stalled on stale IB memory).
++	 */
++	for (unsigned b = 0; b < nbos; b++) {
++		FlushPoC_DcacheRegion(bos[b].kva, (vm_size_t)bos[b].size);
++	}
++	for (unsigned i = 0; i < n; i++) {
++		ring_pkt7(CP_INDIRECT_BUFFER, 3);
++		ring_out((uint32_t)ib_va[i]);
++		ring_out((uint32_t)(ib_va[i] >> 32));
++		ring_out(ib_dw[i]);
++	}
++	ring_pkt7(CP_WAIT_FOR_IDLE, 0);
++	ring_pkt7(CP_MEM_WRITE, 3);
++	ring_out(GPU_VA_SCRATCH + GPU_FENCE_OFF);
++	ring_out(0);
++	ring_out(++fence_seq);
++	FlushPoC_DcacheRegion(gm + GM_RING, 0x8000);
++	gpu_wr(R_CP_RB_WPTR, ring_w);
++	*seqno = fence_seq;
++	return 0;
++}
++
++int
++marble_gpu_wait(uint32_t seqno, unsigned timeout_ms)
++{
++	volatile uint32_t *f = (volatile uint32_t *)(gm + GM_SCRATCH + GPU_FENCE_OFF);
++	for (unsigned t = 0; t <= timeout_ms * 10; t++) {
++		FlushPoC_DcacheRegion(gm + GM_SCRATCH + GPU_FENCE_OFF, 64);
++		if ((int32_t)(*f - seqno) >= 0) {
++			for (unsigned b = 0; b < nbos; b++) {   /* drop stale lines: user space reads GPU results */
++				FlushPoC_DcacheRegion(bos[b].kva, (vm_size_t)bos[b].size);
++			}
++			return 0;
++		}
++		delay(100);
++	}
++	printf("MARBLE GPU: wait %u timed out: fence %u rptr/wptr %u/%u rbbm %08x hw_fault %08x\n", seqno, *f,
++	    gpu_rd(R_CP_RB_RPTR), ring_w, gpu_rd(R_RBBM_STATUS), gpu_rd(R_CP_HW_FAULT));
++	return -1;
++}
++
++/* called once the CP runs: page-table pool for user buffer objects */
++static void
++gpu_service_init(void)
++{
++	if (kmem_alloc_contig(kernel_map, &tbl_pool, GPU_TBL_PAGES * 0x1000, 0xfff, 0, 0,
++	    KMA_DATA | KMA_ZERO | KMA_PERMANENT, VM_KERN_MEMORY_IOKIT) != KERN_SUCCESS) {
++		printf("MARBLE GPU: service: no page-table memory\n");
++		return;
++	}
++	tbl_pool_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)tbl_pool));
++	volatile uint32_t *f = (volatile uint32_t *)(gm + GM_SCRATCH + GPU_FENCE_OFF);
++	*f = 0;
++	FlushPoC_DcacheRegion(gm + GM_SCRATCH + GPU_FENCE_OFF, 64);
++	fence_seq = 0;
++	gpu_ready = 1;
++	printf("MARBLE GPU: service ready: buffer objects at gpu va %llx-%llx, %u table pages\n", GPU_VA_BO_BASE,
++	    GPU_VA_BO_END, GPU_TBL_PAGES);
++}
++
+ /* kgsl gen7_0_0_hwcg_regs (= Linux a730_hwcg), used by gen7_4_0 (A725): {dword offset, value} */
+ static const uint32_t a725_hwcg[][2] = {
+ 	{ 0x000b0, 0x02222222 },	/* RBBM_CLOCK_CNTL_SP0 */
+@@ -1686,6 +1912,8 @@
+ 	if (on < 2) {
+ 		/* marblegpu=1: put the CM3 back in reset (nothing serves it yet); =2 leaves it running */
+ 		gmu_wr(GMU_CM3_SYSRESET, 1);
++	} else if (!c) {
++		gpu_service_init();     /* marblegpu=2: user space may submit (MarbleAccelerator 'marb') */
+ 	}
+ 	printf("MARBLE GPU: cm3 %s\n", on < 2 ? "back in reset" : "left running");
+ }
+--- a/iokit/Kernel/arm/MarbleAccelerator.cpp	2026-11-22 21:10:54
++++ b/iokit/Kernel/arm/MarbleAccelerator.cpp	2026-11-22 21:10:54
+@@ -42,6 +42,137 @@
+ 
+ OSDefineMetaClassAndStructors(MarbleAccelerator, IOAcceleratorES);
+ 
++/*
++ * GPU service client (docs/gpu-plan.md G5 R1), type 'marb' (0x6d617262).
++ * Selectors:
++ *   0 info      -> [ready, chip]
++ *   1 bo_new    [size, fixed_va or 0] -> [handle, gpu va]; map the pages with
++ *               IOConnectMapMemory64(type = handle), write-combined
++ *   2 submit    struct in: n x { u64 gpu va, u32 dwords, u32 0 } -> [seqno]
++ *   3 wait      [seqno, timeout ms] -> [0 done / 1 timeout]
++ *   4 log       struct in: text -> kernel log ("MARBLE GPU USER: ..."), for
++ *               tools started by launchd whose stdout goes nowhere visible
++ */
++extern "C" {
++int marble_gpu_ready(void);
++int marble_gpu_bo_new(uint64_t size, uint64_t fixed_va, unsigned *handle, uint64_t *va);
++int marble_gpu_bo_info(unsigned handle, vm_offset_t *kva, uint64_t *size, uint64_t *va);
++int marble_gpu_submit(const uint64_t *ib_va, const uint32_t *ib_dw, unsigned n, uint32_t *seqno);
++int marble_gpu_wait(uint32_t seqno, unsigned timeout_ms);
++}
++
++class MarbleGPUUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(MarbleGPUUserClient);
++
++public:
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) APPLE_KEXT_OVERRIDE;
++	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
++	    IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(MarbleGPUUserClient, IOUserClient);
++
++static IOLock *marble_gpu_lock;
++
++IOReturn
++MarbleGPUUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++MarbleGPUUserClient::clientMemoryForType(UInt32 type, IOOptionBits *options, IOMemoryDescriptor **memory)
++{
++	vm_offset_t kva;
++	uint64_t size, va;
++	IOLockLock(marble_gpu_lock);
++	int r = marble_gpu_bo_info(type, &kva, &size, &va);
++	IOLockUnlock(marble_gpu_lock);
++	if (r) {
++		return kIOReturnBadArgument;
++	}
++	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(kva, size, kIODirectionInOut, kernel_task);
++	if (!md) {
++		return kIOReturnNoMemory;
++	}
++	*options = (*options & ~kIOMapCacheMask) | kIOMapWriteCombineCache;
++	*memory = md;  /* the caller releases */
++	return kIOReturnSuccess;
++}
++
++IOReturn
++MarbleGPUUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *a,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target, __unused void *reference)
++{
++	IOReturn ret = kIOReturnSuccess;
++	IOLockLock(marble_gpu_lock);
++	switch (selector) {
++	case 0:
++		if (a->scalarOutputCount < 2) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		a->scalarOutput[0] = (uint64_t)marble_gpu_ready();
++		a->scalarOutput[1] = 0x07030002;
++		break;
++	case 1: {
++		unsigned h;
++		uint64_t va;
++		if (a->scalarInputCount < 2 || a->scalarOutputCount < 2 ||
++		    marble_gpu_bo_new(a->scalarInput[0], a->scalarInput[1], &h, &va)) {
++			ret = kIOReturnNoMemory;
++			break;
++		}
++		a->scalarOutput[0] = h;
++		a->scalarOutput[1] = va;
++		break;
++	}
++	case 2: {
++		const uint8_t *in = (const uint8_t *)a->structureInput;
++		unsigned n = a->structureInputSize / 16;
++		uint64_t va[64];
++		uint32_t dw[64], seq;
++		if (!in || n == 0 || n > 64 || a->scalarOutputCount < 1) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		for (unsigned i = 0; i < n; i++) {
++			memcpy(&va[i], in + 16 * i, 8);
++			memcpy(&dw[i], in + 16 * i + 8, 4);
++		}
++		if (marble_gpu_submit(va, dw, n, &seq)) {
++			ret = kIOReturnNotReady;
++			break;
++		}
++		a->scalarOutput[0] = seq;
++		break;
++	}
++	case 3:
++		if (a->scalarInputCount < 2 || a->scalarOutputCount < 1) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		a->scalarOutput[0] = marble_gpu_wait((uint32_t)a->scalarInput[0], (unsigned)a->scalarInput[1]) ? 1 : 0;
++		break;
++	case 4: {
++		char text[256];
++		uint32_t n = a->structureInputSize < sizeof(text) - 1 ? a->structureInputSize : sizeof(text) - 1;
++		memcpy(text, a->structureInput, n);
++		text[n] = 0;
++		IOLog("MARBLE GPU USER: %s", text);
++		break;
++	}
++	default:
++		ret = kIOReturnUnsupported;
++	}
++	IOLockUnlock(marble_gpu_lock);
++	return ret;
++}
++
+ class MarbleAcceleratorUserClient : public IOUserClient {
+ 	OSDeclareDefaultStructors(MarbleAcceleratorUserClient);
+ 
+@@ -91,6 +222,24 @@
+ {
+ 	char name[32];
+ 	proc_selfname(name, sizeof(name));
++	if (type == 0x6d617262 /* 'marb' */) {
++		if (!marble_gpu_lock) {
++			marble_gpu_lock = IOLockAlloc();
++		}
++		MarbleGPUUserClient *g = OSTypeAlloc(MarbleGPUUserClient);
++		if (g == NULL || !g->initWithTask(owningTask, securityID, type, properties) || !g->attach(this) ||
++		    !g->start(this)) {
++			if (g) {
++				g->detach(this);
++				g->release();
++			}
++			return kIOReturnNoMemory;
++		}
++		IOLog("MARBLE METAL: %s opened the GPU service ('marb'), gpu %s\n", name,
++		    marble_gpu_ready() ? "ready" : "NOT ready");
++		*handler = g;
++		return kIOReturnSuccess;
++	}
+ 	MarbleAcceleratorUserClient *uc = OSTypeAlloc(MarbleAcceleratorUserClient);
+ 	if (uc == NULL || !uc->initWithTask(owningTask, securityID, type, properties) ||
+ 	    !uc->attach(this) || !uc->start(this)) {

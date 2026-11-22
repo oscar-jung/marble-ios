@@ -304,3 +304,26 @@ G0 ─┬─ G1 (커널 Adreno) ── G2 (user client + Mesa) ──┐
   - **`info.textures_used`/`samplers_used`가 비어 있어** ir3가 `SP_PS_CONFIG NTEX=0 NSAMP=0`을 냄 → 모든 샘플이 0. GLSL 프런트엔드는 sampler 변수에서 채우는데, 인덱스 방식인 air2nir는 직접 채워야 함 → 고침
   - 디버깅용: 재생 형식 v2 (`rd2adt.py … IOVA:SIZE`, 커널 패치 1024)로 텍스처·UBO·정점 버퍼 영역도 재생 후 확인. 비교 기준으로 Mesa GLSL 텍스처 삼각형(`tri.c -DTEXTURED`)도 재생 (2016 초록 ✅)
 - 의미: AIR → NIR → ir3 컴파일 결과가 **실제 Adreno 725에서 맞게 실행됨**이 확인됨. 다음은 G5 본체: backboardd의 Metal 호출을 이 경로(gallium freedreno + 커널 제출)로 연결
+
+## G5 런타임 계획 (2026-11-22)
+
+G5-1로 AIR→NIR→ir3 결과가 GPU에서 맞게 도는 것을 확인했으니, 이제 backboardd의 Metal 호출을 실제 GPU로 보내는 런타임을 만든다. 핵심 결정: **명령 스트림 생성은 Mesa freedreno(gallium)를 그대로 iOS 사용자 공간에서 돌린다** (a7xx 상태 레지스터를 직접 쓰지 않음).
+
+| 단계 | 내용 | 완료 기준 |
+|---|---|---|
+| **R1 커널 GPU 서비스** | `marble_gpu.c`: GPU BO 할당(연속 메모리, GPU VA 매핑, 고정 VA 가능), IB 제출(링에 `CP_INDIRECT_BUFFER` + 펜스 쓰기), 펜스 대기. `MarbleAccelerator` 사용자 클라이언트(타입 `'marb'`)로 노출, BO는 `clientMemoryForType`로 사용자 매핑 | 폰의 사용자 공간 도구(`gpusubmit`)가 캡처한 Tds4 draw를 이 인터페이스로 제출해 같은 픽셀을 얻음 |
+| **R2 Mesa on iOS** | Mesa(gallium freedreno + ir3 + nir + util)를 iOS arm64로 교차 빌드. `src/freedreno/drm`에 `marble` 백엔드(fd_device/bo/submit → R1 사용자 클라이언트) | 폰에서 catest가 직접 그림 |
+| **R3 MarbleMetal** | 프로브 번들을 실제 구현으로: MTLDevice/큐/커맨드 버퍼/렌더 인코더/블릿 → gallium. CA 셰이더는 호스트에서 `air2nir` 후 **직렬화한 NIR**로 번들에 넣음(기기에 LLVM 불필요, ir3 컴파일만 기기에서). 텍스처는 IOSurface 메모리를 GPU에 매핑 | backboardd가 프로브 대신 실제 장치로 한 프레임 그림 |
+| **R4 CA 합성** | SpringBoard 잠금화면을 GPU로 합성, 소프트웨어 대비 측정 | 잠금화면이 GPU 경로로 표시 |
+
+### 2026-11-22 — G5 R1: 사용자 공간에서 GPU 제출 ✅ (`build-local/logs/gpusvc-5.log`)
+
+- 커널 (`xnu/marble-patches/1025-marble-gpu-service.patch`, boot-arg `marblegpu=2`):
+  - BO: 연속 메모리, GPU VA 매핑 (자동 0x80000000부터 또는 고정 주소), 자체 페이지 테이블 풀, CB0/CB1 TLBIALL
+  - 제출: IB마다 `CP_INDIRECT_BUFFER` → `CP_WAIT_FOR_IDLE` → 펜스 워드에 `CP_MEM_WRITE`
+  - 대기: 펜스 폴링
+- `MarbleAccelerator` 사용자 클라이언트 `'marb'`: 0 info, 1 bo_new, 2 submit, 3 wait, 4 log. BO는 `IOConnectMapMemory64`로 매핑
+- 시험: msh에서는 동적 실행 파일이 dyld 단계에서 SIGKILL됨 (Apple `hidutil`도 같음) → launchd 부팅(`make -C shim xnu-gpusvc`)에서 backboardd가 MarbleMetal 번들을 로드할 때 `gpusubmit_run()`이 번들 안 캡처(`gpu.mrpl` = CA Tds4)를 제출
+- 결과: **backboardd·SpringBoard 각각 Tds4 draw 제출 → 펜스 완료, 렌더 타깃 초록 4096**
+- 잡은 문제: `clientMemoryForType`의 write-combine 요청이 적용되지 않아 사용자 매핑이 캐시 가능 → GPU가 IB를 못 읽고 멈춤. 제출/대기 때 커널 별칭으로 BO를 clean+invalidate (데이터 캐시가 물리 태그라 됨). 나중에 매핑 캐시 속성을 제대로 맞출 것
+- 남은 것: BO 해제 없음(최대 256개), 자체 시험이 번들을 로드하는 모든 프로세스에서 돎 → R2에서 정리

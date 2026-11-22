@@ -448,6 +448,8 @@ new_buffer(void *bytes, unsigned long len, BOOL copy)
 @interface _MTLDevice : NSObject
 @end
 
+int gpusubmit_run(const char *path);
+
 @interface MarbleMetalDevice : _MTLDevice
 @end
 
@@ -470,6 +472,19 @@ new_buffer(void *bytes, unsigned long len, BOOL copy)
 	}
 	free(all);
 	lg("bundle loaded (MarbleMetalDevice), protocols added:%s", names);
+
+	/* G5 R1: replay the bundled capture through the kernel GPU service once */
+	static dispatch_once_t once;
+	dispatch_once(&once, ^{
+		NSString *cap = [[NSBundle bundleWithPath:@"/System/Library/Extensions/MarbleMetal.bundle"]
+		    pathForResource:@"gpu" ofType:@"mrpl"];
+		if (cap) {
+			dispatch_after(dispatch_time(DISPATCH_TIME_NOW, 2 * NSEC_PER_SEC),
+			    dispatch_get_global_queue(QOS_CLASS_DEFAULT, 0), ^{
+				lg("gpu self-test: %s -> %d", cap.UTF8String, gpusubmit_run(cap.UTF8String));
+			});
+		}
+	});
 
 	/*
 	 * Encoder protocols (MTLRenderCommandEncoder, MTLBlitCommandEncoder ...)
