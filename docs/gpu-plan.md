@@ -174,3 +174,20 @@ G0 ─┬─ G1 (커널 Adreno) ── G2 (user client + Mesa) ──┐
   - SMMU 폴트 없음
 - 다음: CP 인터럽트/펜스 (GPU 인터럽트를 GIC로), 그다음 G2 (유저 클라이언트 + Mesa freedreno IOKit 백엔드) / G3 (MarbleMetal 프로브 번들)
 
+### 2026-11-22 — G3 Metal 프로브 1단계 (XNU 1016): 번들이 backboardd에 로드되고 Metal이 장치를 만듦 (진행 중) (`build-local/logs/metal-1..5.log`)
+
+- `xnu/marble-patches/1016-marble-metal-probe.patch`:
+  - `iokit/Kernel/arm/MarbleAccelerator.cpp`: `IOAcceleratorES` 클래스 + `MarbleAccelerator` (boot-arg `marblemetal=1`일 때만 등록), `MetalPluginName = MarbleMetal`, `MetalPluginClassName = MarbleMetalDevice`. user client는 모든 호출을 받아 출력 0, (type, selector)별 첫 호출 로그
+  - `bsd/dev/marble_files.c` + `bsd_init.c` 훅 + `vfs_syscalls.c`의 `marble_kmkdir`: ADT `/marble-files`에 담긴 파일 트리를 루트 마운트 직후(`rootrw=1`) 커널이 설치 → 호스트에서 폰 루트로 파일을 넣는 경로 (번들, 새 msh)
+- `tools/mkadt_marble.py --install DIR`, `make -C shim xnu-metal [METAL_INIT=launchd|msh]` (번들 + 새 msh를 `build-local/install-metal`에 모아 ADT로)
+- `userland/marblemetal`: 프로브 번들 (`MarbleMetalDevice`). 모르는 셀렉터는 처음 쓰일 때 로그 + 0/nil 반환 스텁을 붙임. stderr는 SWEET 커널이 콘솔로 보냄 (`|backboardd| MMTL ...`)
+- msh: `put PATH OCTAL` (콘솔로 hex 줄 수신) 추가 — 폰의 msh 교체는 위 ADT 설치로 해결
+- 반복 결과 (각 단계가 Metal의 요구 하나씩을 드러냄):
+  1. metal-1: IOAcceleratorES 발견 (`-> 1 found`), **AMFI가 ad-hoc 번들 로드 허용**, 그러나 `initWithAcceleratorPort:` 안 옴 → Metal `getMetalPluginClassForService`가 `[cls isSubclassOfClass:[_MTLDevice class]]`를 요구 (Metal 디스어셈블로 확인)
+  2. metal-2: `_MTLDevice` 하위 클래스로 → `-[_MTLDevice initWithAcceleratorPort:]`는 추상 (unrecognized selector)
+  3. metal-3: `[super init]` → `MTLAddDevice`: `conformsToProtocol:@protocol(MTLDevice)` assert
+  4. metal-4: 런타임 `class_addProtocol` → 다음 assert `MTLDeviceSPI`
+  5. metal-5: `MTLDevice*` 프로토콜 전부 추가 → 장치 등록 통과. 이후 호출 순서: `-featureProfile`, `-maxBufferLength` → (스텁 0 반환) → SIGSEGV
+- 이 모드에선 backboardd가 크래시 루프 → 화면/SpringBoard 안 됨 (프로브 전용, `marblemetal=1`일 때만)
+- 다음: 프로퍼티 getter에 그럴듯한 값 (AGX A11 기준) 반환, 크래시 주소 심볼화, `_MTLDevice`가 구현한 메서드도 로그 (상속 메서드 트램펄린) → CoreAnimation이 장치에 요구하는 API 목록 완성
+

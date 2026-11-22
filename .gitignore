@@ -3,3 +3,4 @@ shim/out/
 __pycache__/
 build-local/
 userland/out/
+userland/marblemetal/out/

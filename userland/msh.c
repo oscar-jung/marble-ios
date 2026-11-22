@@ -49,6 +49,9 @@ typedef unsigned char uint8_t;
 
 #define O_RDONLY    0
 #define O_RDWR      2
+#define O_WRONLY    1
+#define O_CREAT     0x200
+#define O_TRUNC     0x400
 #define O_DIRECTORY 0x100000
 #define F_GETPATH   50
 #define MNT_NOWAIT  2
@@ -548,7 +551,8 @@ help(void)
 	    "  run /PATH [ARGS]  (posix_spawn + wait)   reboot\n"
 	    "  mountrw  (remount / read-write; needs boot-arg ufsrw=1)\n"
 	    "  chown UID GID PATH  chmod OCTAL PATH  ln SRC DST  ln -s TARGET DST\n"
-	    "  apply MANIFEST  (owners/modes, tools/mkiosroot_mac.sh)\n");
+	    "  apply MANIFEST  (owners/modes, tools/mkiosroot_mac.sh)\n"
+	    "  put PATH OCTAL  (receive a file: tools/usbput.py)\n");
 }
 
 static void
@@ -564,6 +568,92 @@ prompt(void)
 	puts_("marble:");
 	puts_(cwd[0] ? cwd : "?");
 	puts_("# ");
+}
+
+/*
+ * put PATH MODE: receive a file over the console (tools/usbput.py). Lines of
+ * lowercase hex (at most 512 digits) until a line ".", answered "+N" each so
+ * the host never overruns the tty; ends with the byte count and a sum.
+ */
+static void
+cmd_put(const char *path, const char *mode)
+{
+	static char line[1100];
+	static uint8_t buf[600];
+	long fd = S3(SYS_open, path, O_WRONLY | O_CREAT | O_TRUNC, octal(mode));
+	if (fail(path, fd)) {
+		return;
+	}
+	unsigned long total = 0, sum = 0;
+	char ack[24];
+	for (;;) {
+		long n = S3(SYS_read, 0, line, sizeof(line) - 1);
+		if (n <= 0) {
+			continue;
+		}
+		line[n] = 0;
+		if (line[0] == '.') {
+			break;
+		}
+		long k = 0;
+		int hi = -1;
+		for (long i = 0; i < n; i++) {
+			char c = line[i];
+			int v = c >= '0' && c <= '9' ? c - '0' : c >= 'a' && c <= 'f' ? c - 'a' + 10 : -1;
+			if (v < 0) {
+				continue;
+			}
+			if (hi < 0) {
+				hi = v;
+			} else {
+				buf[k] = (uint8_t)(hi << 4 | v);
+				sum += buf[k++];
+				hi = -1;
+			}
+		}
+		if (k && S3(SYS_write, fd, buf, k) != k) {
+			puts_("put: write failed\n");
+			break;
+		}
+		total += (unsigned long)k;
+		/* "+<total>" */
+		int j = 0;
+		char d[20];
+		int m = 0;
+		unsigned long t = total;
+		do {
+			d[m++] = (char)('0' + t % 10);
+			t /= 10;
+		} while (t);
+		ack[j++] = '+';
+		while (m) {
+			ack[j++] = d[--m];
+		}
+		ack[j++] = '\n';
+		out(ack, (size_t)j);
+	}
+	S1(SYS_close, fd);
+	char r[64];
+	int j = 0;
+	const char *h = "put: done ";
+	while (*h) {
+		r[j++] = *h++;
+	}
+	unsigned long v[2] = { total, sum & 0xffffffff };
+	for (int q = 0; q < 2; q++) {
+		char d[20];
+		int m = 0;
+		unsigned long t = v[q];
+		do {
+			d[m++] = (char)('0' + t % 10);
+			t /= 10;
+		} while (t);
+		while (m) {
+			r[j++] = d[--m];
+		}
+		r[j++] = q ? '\n' : ' ';
+	}
+	out(r, (size_t)j);
 }
 
 static void
@@ -643,6 +733,8 @@ dispatch(int argc, char **argv)
 		fail(argv[3], S2(SYS_symlink, argv[2], argv[3]));
 	} else if (seq(c, "ln") && argc > 2) {
 		fail(argv[2], S2(SYS_link, argv[1], argv[2]));
+	} else if (seq(c, "put") && argc > 2) {
+		cmd_put(argv[1], argv[2]);
 	} else if (seq(c, "apply") && a1) {
 		cmd_apply(a1);
 	} else if (seq(c, "reboot")) {

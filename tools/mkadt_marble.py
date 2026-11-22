@@ -23,7 +23,13 @@ on the phone in M0-M5a), builds the tree, then adjusts it:
     "gmu" (gmu_gen70000.bin). The files come from the phone's vendor image
     and are not redistributable: only local boot images carry them
 
-  mkadt_marble.py OUT.adt [--qemu] [--ufs] [--gpu-fw DIR] [--dump]
+  - /marble-files only with --install DIR: every directory and file under
+    DIR, installed at the same path on the root volume by the kernel right
+    after the root mounts (xnu/marble-patches: bsd/dev/marble_files.c, needs
+    rootrw=1). Properties: count, p<i> path, m<i> mode (S_IFDIR for
+    directories), d<i> bytes. Parents come before children
+
+  mkadt_marble.py OUT.adt [--qemu] [--ufs] [--gpu-fw DIR] [--install DIR] [--dump]
 
 --qemu: QEMU virt instead of the phone (GIC 0x08000000/0x080a0000 with the
 GICv3 default stride, CNTFRQ 62.5 MHz, one CPU, RAM at 0x100000000), for a
@@ -78,7 +84,24 @@ def child(node, name):
     raise KeyError(name)
 
 
-def build(qemu=False, ufs=False, gpu_fw=None):
+def install_node(top):
+    entries = []
+    for d, dirs, files in os.walk(top):
+        dirs.sort()
+        rel = "/" + os.path.relpath(d, top) if d != top else None
+        if rel:
+            entries.append((rel, 0o40755, b""))
+        for f in sorted(files):
+            full = os.path.join(d, f)
+            mode = 0o100755 if os.access(full, os.X_OK) else 0o100644
+            entries.append(("/" + os.path.relpath(full, top), mode, open(full, "rb").read()))
+    props = [("count", struct.pack("<I", len(entries)))]
+    for i, (path, mode, data) in enumerate(entries):
+        props += [(f"p{i}", cstr(path)), (f"m{i}", struct.pack("<I", mode)), (f"d{i}", data)]
+    return mkadt.node("marble-files", props), entries
+
+
+def build(qemu=False, ufs=False, gpu_fw=None, install=None):
     mkadt.PHYS_BASE, mkadt.MEM_SIZE = (QEMU_PHYS_BASE, QEMU_MEM_SIZE) if qemu else (PHYS_BASE, MEM_SIZE)
     mkadt.GICD, mkadt.GICD_SIZE = GICD, GICD_SIZE
     mkadt.GICR, mkadt.GICR_SIZE = GICR, GICR_SIZE
@@ -102,6 +125,11 @@ def build(qemu=False, ufs=False, gpu_fw=None):
             ("zap", zap),
             ("sqe", open(os.path.join(gpu_fw, "a730_sqe.fw"), "rb").read()),
             ("gmu", open(os.path.join(gpu_fw, "gmu_gen70000.bin"), "rb").read())]))
+    if install:
+        node, entries = install_node(install)
+        root.children.append(node)
+        for path, mode, data in entries:
+            print(f"install {mode:o} {len(data):7} {path}", file=sys.stderr)
     return root
 
 
@@ -109,7 +137,8 @@ def main() -> None:
     if len(sys.argv) < 2 or sys.argv[1].startswith("-"):
         sys.exit(__doc__)
     gpu_fw = sys.argv[sys.argv.index("--gpu-fw") + 1] if "--gpu-fw" in sys.argv else None
-    root = build(qemu="--qemu" in sys.argv, ufs="--ufs" in sys.argv, gpu_fw=gpu_fw)
+    install = sys.argv[sys.argv.index("--install") + 1] if "--install" in sys.argv else None
+    root = build(qemu="--qemu" in sys.argv, ufs="--ufs" in sys.argv, gpu_fw=gpu_fw, install=install)
     blob = adt.serialize(root)
     open(sys.argv[1], "wb").write(blob)
     if "--dump" in sys.argv:

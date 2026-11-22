@@ -183,6 +183,19 @@ GPU_FW ?= ../build-local/fw/gpu
 xnu-gpu:
 	$(MAKE) xnu ADT_FLAGS="--ufs --gpu-fw $(GPU_FW)" \
 		XNU_CMDLINE="$(XNU_CMDLINE) ufsrw=1 rootrw=1 launchdsuffix=msh marblegpu=1 rd=ufsroot0 ufsroot=ios"
+.PHONY: xnu-metal
+# G3: like xnu-gpu, plus the IOAcceleratorES service (marblemetal=1) and the
+# files under INSTALL_DIR written to the root at boot (Metal probe bundle,
+# new msh). make -C ../userland && make -C ../userland/marblemetal first.
+INSTALL_DIR ?= ../build-local/install-metal
+METAL_INIT  ?= msh
+xnu-metal:
+	rm -rf $(INSTALL_DIR)
+	mkdir -p $(INSTALL_DIR)/System/Library/Extensions $(INSTALL_DIR)/usr/appleinternal/sbin
+	cp -R ../userland/marblemetal/out/MarbleMetal.bundle $(INSTALL_DIR)/System/Library/Extensions/
+	cp ../userland/out/msh $(INSTALL_DIR)/usr/appleinternal/sbin/launchd.msh
+	$(MAKE) xnu ADT_FLAGS="--ufs --gpu-fw $(GPU_FW) --install $(INSTALL_DIR)" \
+		XNU_CMDLINE="$(XNU_CMDLINE) ufsrw=1 rootrw=1 marblegpu=1 marblemetal=1 $(if $(filter msh,$(METAL_INIT)),launchdsuffix=msh,unentitled_ios_sim_launch=1 ignition_level=1 wdt_test=no_user_checkin launchd_unsecure_cache=1 wdt=-1 -noprogress) rd=ufsroot0 ufsroot=ios"
 .PHONY: xnu-init
 # M5b-3a: XNU + mockfs RAM disk root running sweet-init as PID 1.
 xnu-init: out/sweet-init

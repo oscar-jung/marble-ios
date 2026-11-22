@@ -1,0 +1,331 @@
+--- a/iokit/conf/files.arm64	2026-11-22 11:53:42
++++ b/iokit/conf/files.arm64	2026-11-22 12:28:53
+@@ -13,6 +13,7 @@
+ iokit/Kernel/arm/SweetEntitlements.cpp                           optional iokitcpp
+ iokit/Kernel/arm/SweetKeyStore.cpp                               optional iokitcpp
+ iokit/Kernel/arm/SweetWatchdog.cpp                               optional iokitcpp
++iokit/Kernel/arm/MarbleAccelerator.cpp                           optional iokitcpp
+ iokit/Kernel/arm/SweetSurface.cpp                                optional iokitcpp
+ iokit/Kernel/arm/SweetFramebuffer.cpp                            optional iokitcpp
+ iokit/Kernel/arm/SweetBattery.cpp                                optional iokitcpp
+--- a/iokit/KernelConfigTables.cpp	2026-11-22 11:53:42
++++ b/iokit/KernelConfigTables.cpp	2026-11-22 12:28:53
+@@ -58,6 +58,11 @@
+     "     'IOMatchCategory' = IOWatchdog;"
+     "   },"
+     "   {"
++    "     'IOClass'         = MarbleAccelerator;"
++    "     'IOProviderClass' = IOResources;"
++    "     'IOMatchCategory' = IOAcceleratorES;"
++    "   },"
++    "   {"
+     "     'IOClass'         = IOCoreSurfaceRoot;"
+     "     'IOProviderClass' = IOResources;"
+     "     'IOMatchCategory' = IOCoreSurfaceRoot;"
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -112,6 +112,7 @@
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
+ bsd/dev/marble_gpu.c			standard
++bsd/dev/marble_files.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+--- a/bsd/kern/bsd_init.c	2026-11-22 11:57:08
++++ b/bsd/kern/bsd_init.c	2026-11-22 12:28:53
+@@ -942,6 +942,13 @@
+ 			if (autherr) {
+ 				printf("SWEET: root volume is not authenticated (error %d); continuing unsealed\n", autherr);
+ 			}
++#if defined(SWEET_BOARD_MARBLE)
++			{
++				/* marble: files carried in the ADT (bsd/dev/marble_files.c) */
++				extern void marble_install_files(void);
++				marble_install_files();
++			}
++#endif
+ #else
+ 			if (autherr) {
+ 				panic("rootvp not authenticated after mounting");
+--- a/bsd/vfs/vfs_syscalls.c
++++ b/bsd/vfs/vfs_syscalls.c
+@@ -9829,7 +9829,21 @@
+ 	}
+ 
+ 	return error;
++}
++
++#if defined(SWEET_BOARD_MARBLE)
++/* marble: mkdir from the kernel (bsd/dev/marble_files.c installs files carried in the ADT). */
++int marble_kmkdir(const char *path, int mode);
++int
++marble_kmkdir(const char *path, int mode)
++{
++	struct vnode_attr va;
++
++	VATTR_INIT(&va);
++	VATTR_SET(&va, va_mode, mode & ACCESSPERMS);
++	return mkdir1at(vfs_context_kernel(), CAST_USER_ADDR_T(path), &va, AT_FDCWD, UIO_SYSSPACE);
+ }
++#endif
+ 
+ /*
+  * mkdir_extended: Create a directory; with extended security (ACL).
+--- /dev/null
++++ b/iokit/Kernel/arm/MarbleAccelerator.cpp	2026-11-22 12:28:53
+@@ -0,0 +1,159 @@
++/*
++ * marble: an IOAcceleratorES service for the Metal probe (docs/gpu-plan.md G3).
++ *
++ * Metal, QuartzCore, OpenGLES ... look up IOServiceMatching("IOAcceleratorES"),
++ * read MetalPluginName (and MetalPluginClassName) from it and load
++ * /System/Library/Extensions/<MetalPluginName>.bundle, whose principal class
++ * is sent initWithAcceleratorPort:. On marble nothing provides the class, so
++ * backboardd keeps polling for it and CoreAnimation draws on the CPU.
++ *
++ * With boot-arg marblemetal=1 this registers MarbleAccelerator (an
++ * IOAcceleratorES) carrying MetalPluginName = MarbleMetal, so the probe
++ * bundle (userland/marblemetal) gets loaded and can log what Metal and its
++ * clients ask for. Its user client accepts every call, zeroes the outputs
++ * and logs each (type, selector) the first time. No GPU access here yet.
++ */
++#include <pexpert/arm64/board_config.h>
++
++#if defined(SWEET)
++#include <IOKit/IOService.h>
++#include <IOKit/IOUserClient.h>
++#include <IOKit/IOKitKeys.h>
++#include <IOKit/IOLib.h>
++#include <IOKit/IOMemoryDescriptor.h>
++#include <pexpert/pexpert.h>
++#include <sys/proc.h>
++
++class IOAcceleratorES : public IOService {
++	OSDeclareDefaultStructors(IOAcceleratorES);
++};
++
++OSDefineMetaClassAndStructors(IOAcceleratorES, IOService);
++
++class MarbleAccelerator : public IOAcceleratorES {
++	OSDeclareDefaultStructors(MarbleAccelerator);
++
++public:
++	bool start(IOService *provider) APPLE_KEXT_OVERRIDE;
++	IOReturn newUserClient(task_t owningTask, void *securityID, UInt32 type,
++	    OSDictionary *properties, IOUserClient **handler) APPLE_KEXT_OVERRIDE;
++	IOReturn setProperties(OSObject *properties) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(MarbleAccelerator, IOAcceleratorES);
++
++class MarbleAcceleratorUserClient : public IOUserClient {
++	OSDeclareDefaultStructors(MarbleAcceleratorUserClient);
++
++public:
++	uint32_t fType;
++	IOReturn clientClose(void) APPLE_KEXT_OVERRIDE;
++	IOReturn externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++	    IOExternalMethodDispatch *dispatch, OSObject *target,
++	    void *reference) APPLE_KEXT_OVERRIDE;
++	IOReturn clientMemoryForType(UInt32 type, IOOptionBits *options,
++	    IOMemoryDescriptor **memory) APPLE_KEXT_OVERRIDE;
++};
++
++OSDefineMetaClassAndStructors(MarbleAcceleratorUserClient, IOUserClient);
++
++bool
++MarbleAccelerator::start(IOService *provider)
++{
++	uint32_t on = 0;
++	if (!PE_parse_boot_argn("marblemetal", &on, sizeof(on)) || !on) {
++		return false;
++	}
++	if (!IOService::start(provider)) {
++		return false;
++	}
++	setProperty("MetalPluginName", "MarbleMetal");
++	setProperty("MetalPluginClassName", "MarbleMetalDevice");
++	setProperty("MarbleGPU", "Adreno725");
++	registerService();
++	IOLog("MARBLE METAL: IOAcceleratorES registered (MetalPluginName MarbleMetal)\n");
++	return true;
++}
++
++IOReturn
++MarbleAccelerator::setProperties(OSObject *properties)
++{
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	OSDictionary *d = OSDynamicCast(OSDictionary, properties);
++	IOLog("MARBLE METAL: %s setProperties (%u keys)\n", name, d ? d->getCount() : 0);
++	return kIOReturnSuccess;
++}
++
++IOReturn
++MarbleAccelerator::newUserClient(task_t owningTask, void *securityID, UInt32 type,
++    OSDictionary *properties, IOUserClient **handler)
++{
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	MarbleAcceleratorUserClient *uc = OSTypeAlloc(MarbleAcceleratorUserClient);
++	if (uc == NULL || !uc->initWithTask(owningTask, securityID, type, properties) ||
++	    !uc->attach(this) || !uc->start(this)) {
++		IOLog("MARBLE METAL: %s open type %u -> no user client\n", name, (unsigned)type);
++		if (uc) {
++			uc->detach(this);
++			uc->release();
++		}
++		return kIOReturnNoMemory;
++	}
++	uc->fType = type;
++	IOLog("MARBLE METAL: %s open type %u -> ok\n", name, (unsigned)type);
++	*handler = uc;
++	return kIOReturnSuccess;
++}
++
++IOReturn
++MarbleAcceleratorUserClient::clientClose(void)
++{
++	terminate();
++	return kIOReturnSuccess;
++}
++
++IOReturn
++MarbleAcceleratorUserClient::clientMemoryForType(UInt32 type, __unused IOOptionBits *options,
++    __unused IOMemoryDescriptor **memory)
++{
++	char name[32];
++	proc_selfname(name, sizeof(name));
++	IOLog("MARBLE METAL: %s uc type %u clientMemoryForType %u -> unsupported\n", name, fType, (unsigned)type);
++	return kIOReturnUnsupported;
++}
++
++static uint64_t marble_metal_logged[8];   /* (type & 7, selector < 64) already logged */
++
++IOReturn
++MarbleAcceleratorUserClient::externalMethod(uint32_t selector, IOExternalMethodArguments *args,
++    __unused IOExternalMethodDispatch *dispatch, __unused OSObject *target,
++    __unused void *reference)
++{
++	for (uint32_t i = 0; i < args->scalarOutputCount; i++) {
++		args->scalarOutput[i] = 0;
++	}
++	if (args->structureOutputDescriptor != NULL) {
++		IOByteCount len = args->structureOutputDescriptor->getLength();
++		for (IOByteCount off = 0; off < len; off += 8) {
++			static const uint64_t zero = 0;
++			args->structureOutputDescriptor->writeBytes(off, &zero, len - off < 8 ? len - off : 8);
++		}
++	} else if (args->structureOutput != NULL) {
++		bzero(args->structureOutput, args->structureOutputSize);
++	}
++	uint64_t *seen = &marble_metal_logged[fType & 7];
++	if (selector >= 64 || !(*seen & (1ULL << selector))) {
++		if (selector < 64) {
++			*seen |= 1ULL << selector;
++		}
++		char name[32];
++		proc_selfname(name, sizeof(name));
++		IOLog("MARBLE METAL: %s uc type %u sel %u in %u/%u out %u/%u -> ok (zeros)\n", name, fType, selector,
++		    args->scalarInputCount, args->structureInputSize,
++		    args->scalarOutputCount, args->structureOutputSize);
++	}
++	return kIOReturnSuccess;
++}
++#endif /* SWEET */
+--- /dev/null
++++ b/bsd/dev/marble_files.c
+@@ -0,0 +1,92 @@
++/*
++ * marble: install files carried in the ADT into the root volume at boot
++ * (tools/mkadt_marble.py --install DIR). Runs once in bsd_init right after
++ * the root is mounted (read-write with rootrw=1), before init starts.
++ *
++ * /marble-files: "count" (u32), then for i in 0..count-1: "p<i>" path
++ * (C string), "m<i>" mode (u32, S_IFDIR set for directories), "d<i>" the
++ * file's bytes. Directories are created (EEXIST is fine), files are
++ * replaced. Owner is root:wheel. Used to put the Metal probe bundle and new
++ * msh builds on the phone without a write path from the host.
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET) && defined(SWEET_BOARD_MARBLE)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <sys/vnode.h>
++#include <sys/fcntl.h>
++#include <sys/stat.h>
++#include <sys/errno.h>
++#include <sys/kauth.h>
++#include <sys/proc.h>
++#include <sys/uio.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++
++extern int marble_kmkdir(const char *path, int mode);
++void marble_install_files(void);
++
++static uint32_t
++prop_u32(DTEntry e, const char *name, uint32_t dflt)
++{
++	void const *p = NULL;
++	unsigned int len = 0;
++	if (SecureDTGetProperty(e, name, &p, &len) != kSuccess || len < 4) {
++		return dflt;
++	}
++	const uint8_t *b = p;
++	return b[0] | b[1] << 8 | b[2] << 16 | (uint32_t)b[3] << 24;
++}
++
++void
++marble_install_files(void)
++{
++	DTEntry e;
++	if (SecureDTLookupEntry(NULL, "/marble-files", &e) != kSuccess) {
++		return;
++	}
++	uint32_t n = prop_u32(e, "count", 0);
++	vfs_context_t ctx = vfs_context_kernel();
++	int ok = 0;
++	for (uint32_t i = 0; i < n; i++) {
++		char pn[16], mn[16], dn[16];
++		snprintf(pn, sizeof(pn), "p%u", i);
++		snprintf(mn, sizeof(mn), "m%u", i);
++		snprintf(dn, sizeof(dn), "d%u", i);
++		void const *path = NULL, *data = NULL;
++		unsigned int plen = 0, dlen = 0;
++		if (SecureDTGetProperty(e, pn, &path, &plen) != kSuccess || plen < 2) {
++			continue;
++		}
++		uint32_t mode = prop_u32(e, mn, 0644);
++		int err;
++		if ((mode & S_IFMT) == S_IFDIR) {
++			err = marble_kmkdir(path, mode & ALLPERMS);
++			if (err == EEXIST) {
++				err = 0;
++			}
++			printf("MARBLE FILES: mkdir %s -> %d\n", (const char *)path, err);
++		} else {
++			if (SecureDTGetProperty(e, dn, &data, &dlen) != kSuccess) {
++				dlen = 0;
++			}
++			vnode_t vp = NULLVP;
++			err = vnode_open(path, O_CREAT | O_TRUNC | FWRITE, mode & ALLPERMS, 0, &vp, ctx);
++			if (!err) {
++				int resid = 0;
++				err = vn_rdwr(UIO_WRITE, vp, (caddr_t)(uintptr_t)data, (int)dlen, 0, UIO_SYSSPACE,
++				    IO_NOAUTH | IO_SYNC | IO_UNIT, vfs_context_ucred(ctx), &resid, vfs_context_proc(ctx));
++				if (!err && resid) {
++					err = EIO;
++				}
++				int cerr = vnode_close(vp, FWRITE, ctx);
++				if (!err) {
++					err = cerr;
++				}
++			}
++			printf("MARBLE FILES: write %s (%u B, mode %o) -> %d\n", (const char *)path, dlen, mode & ALLPERMS, err);
++		}
++		ok += !err;
++	}
++	printf("MARBLE FILES: %d/%u installed\n", ok, n);
++}
++#endif
