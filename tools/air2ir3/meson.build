@@ -6,7 +6,7 @@ _llvm_libs = run_command(_llvm_config, '--link-shared', '--ldflags', '--libs', c
 
 executable(
   'air2ir3',
-  'air2ir3.c',
+  'air2ir3.c', 'air2nir.c',
   c_args : _llvm_cflags + ['-Wno-declaration-after-statement'],
   link_args : _llvm_libs + [ld_args_build_id],
   link_with : [libfreedreno_ir3, libfreedreno_common],

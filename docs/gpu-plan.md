@@ -284,3 +284,23 @@ G0 ─┬─ G1 (커널 Adreno) ── G2 (user client + Mesa) ──┐
   - 2016 = 64x64에서 `x+y < 63`인 픽셀 수 → 삼각형이 정확히 그려짐
   - → Adreno 725의 3D 파이프라인 (VFD, VS/FS 실행, 래스터, RB 쓰기, 2D 블릿 clear)이 우리 커널에서 동작
 - 다음: 이 재생 틀에 G4가 만든 CA 셰이더(`air2ir3` 출력)를 넣어 실행 → 그 뒤 G5 런타임(커맨드 스트림을 직접 생성)
+
+### 2026-11-22 — G5-1: CoreAnimation 셰이더로 GPU에서 그리기 ✅ (`build-local/logs/draw-2..13.log`)
+
+- **방법** (`tools/catest`): `air2nir`(G4 번역기를 라이브러리로 분리)의 NIR을 Mesa freedreno **gallium 드라이버에 직접** 넘김
+  - `fd_drm_screen_create_renderonly` → `create_vs/fs_state(PIPE_SHADER_IR_NIR)`, UBO/텍스처/샘플러/정점 버퍼를 air2nir 자원 배치대로 바인딩 → `draw_vbo`
+  - a7xx 상태 레지스터는 gallium이 생성. drm-shim + `FD_RD_DUMP`로 캡처 → `tools/gpureplay`로 폰에서 재생 → 픽셀 셈
+- **결과** (64x64, 먼저 빨강으로 지움):
+
+  | 시험 | 파이프라인 | 결과 |
+  |---|---|---|
+  | `blit` | `path_blit_vert_lph` + `attachment_clear_frag_lph` | 0인 32x32 사각형 1024 + 빨강 3072 ✅ |
+  | `green` | `path_blit_vert_lph` + 손으로 쓴 AIR (half4(0,1,0,1)) | 초록 1024 + 빨강 3072 ✅ |
+  | `tds4` | **`downsample_blur_vert_lph` + `downsample_4_frag_lph`** (CA 블러 다운샘플: 정점 속성, UBO 4개, 텍스처 4탭 f16, half 가중치, edr) | **초록 4096** ✅ |
+
+- **잡은 문제들**:
+  - FS UBO를 별도 `PIPE_BUFFER`로 만들면 그 BO가 submit 목록에 없어 rd 덤프에서 빠짐 → 재생 시 0. 사용자 상수 버퍼(스트림 BO)로 바꿈
+  - 타일 텍스처는 업로드 blit이 따로 cmdstream을 만듦 → 시험은 LINEAR 텍스처(CPU 복사)로 단일 cmdstream
+  - **`info.textures_used`/`samplers_used`가 비어 있어** ir3가 `SP_PS_CONFIG NTEX=0 NSAMP=0`을 냄 → 모든 샘플이 0. GLSL 프런트엔드는 sampler 변수에서 채우는데, 인덱스 방식인 air2nir는 직접 채워야 함 → 고침
+  - 디버깅용: 재생 형식 v2 (`rd2adt.py … IOVA:SIZE`, 커널 패치 1024)로 텍스처·UBO·정점 버퍼 영역도 재생 후 확인. 비교 기준으로 Mesa GLSL 텍스처 삼각형(`tri.c -DTEXTURED`)도 재생 (2016 초록 ✅)
+- 의미: AIR → NIR → ir3 컴파일 결과가 **실제 Adreno 725에서 맞게 실행됨**이 확인됨. 다음은 G5 본체: backboardd의 Metal 호출을 이 경로(gallium freedreno + 커널 제출)로 연결

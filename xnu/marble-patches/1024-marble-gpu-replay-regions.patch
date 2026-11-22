@@ -1,0 +1,87 @@
+marble: GPU replay checks extra memory regions (MRPL version 2)
+
+rd2adt.py can list IOVA:SIZE regions next to the render target; the
+kernel prints a summary of each after the replay (textures, UBOs, vertex
+buffers), used to debug the CoreAnimation draws (catest).
+
+--- a/bsd/dev/marble_gpu.c	2026-11-22 20:48:26
++++ b/bsd/dev/marble_gpu.c	2026-11-22 20:48:26
+@@ -478,16 +478,29 @@
+ static vm_offset_t rp_mem;
+ static uint64_t rp_pa;
+ 
++/* version 2: u32 nextra + nextra x { u64 iova, u32 size } after the header */
++static uint32_t
++rp_extra_bytes(void)
++{
++	const struct rp_hdr *h = (const void *)rp_blob;
++	if (h->version < 2) {
++		return 0;
++	}
++	uint32_t n;
++	memcpy(&n, rp_blob + sizeof(*h), 4);
++	return 4 + 12 * (n > 8 ? 8 : n);
++}
++
+ static int
+ rp_map(void)
+ {
+ 	const struct rp_hdr *h = (const void *)rp_blob;
+-	if (!rp_blob || rp_len < sizeof(*h) || memcmp(h->magic, "MRPL", 4) || h->version != 1) {
++	if (!rp_blob || rp_len < sizeof(*h) || memcmp(h->magic, "MRPL", 4) || (h->version != 1 && h->version != 2)) {
+ 		return 0;
+ 	}
+ 	uint64_t size = h->hi - h->lo;
+ 	if ((h->lo >> 30) < 2 || h->hi > (1ULL << 32) || size > 0x2000000 ||
+-	    sizeof(*h) + h->ncmd * 12ULL + h->npage * 4104ULL > rp_len) {
++	    sizeof(*h) + rp_extra_bytes() + h->ncmd * 12ULL + h->npage * 4104ULL > rp_len) {
+ 		printf("MARBLE GPU: replay: bad blob (span %llx-%llx)\n", h->lo, h->hi);
+ 		return -1;
+ 	}
+@@ -519,7 +532,7 @@
+ 		l3[(va >> 12) & 0x1ff] = (rp_pa + (va - h->lo)) | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) |
+ 		    (2ULL << 2) | 3;
+ 	}
+-	const uint8_t *pg = rp_blob + sizeof(*h) + h->ncmd * 12;
++	const uint8_t *pg = rp_blob + sizeof(*h) + rp_extra_bytes() + h->ncmd * 12;
+ 	for (uint32_t i = 0; i < h->npage; i++, pg += 4104) {
+ 		uint64_t iova;
+ 		memcpy(&iova, pg, 8);
+@@ -1318,7 +1331,7 @@
+ 		return 0;
+ 	}
+ 	volatile uint32_t *rt = (volatile uint32_t *)(rp_mem + (h->rt - h->lo));
+-	const uint8_t *c = rp_blob + sizeof(*h);
++	const uint8_t *c = rp_blob + sizeof(*h) + rp_extra_bytes();
+ 	for (uint32_t i = 0; i < h->ncmd; i++, c += 12) {
+ 		uint64_t iova;
+ 		uint32_t dw;
+@@ -1351,6 +1364,28 @@
+ 	if (!r && green && red && !zero && !other) {
+ 		printf("MARBLE GPU: replay: GPU DREW THE TRIANGLE\n");
+ 	}
++	if (h->version >= 2) {
++		uint32_t n;
++		memcpy(&n, rp_blob + sizeof(*h), 4);
++		for (uint32_t k = 0; k < n && k < 8; k++) {
++			uint64_t a;
++			uint32_t sz;
++			memcpy(&a, rp_blob + sizeof(*h) + 4 + 12 * k, 8);
++			memcpy(&sz, rp_blob + sizeof(*h) + 4 + 12 * k + 8, 4);
++			if (a < h->lo || a + sz > h->hi) {
++				continue;
++			}
++			volatile uint32_t *w = (volatile uint32_t *)(rp_mem + (a - h->lo));
++			FlushPoC_DcacheRegion((vm_offset_t)w, sz);
++			uint32_t nz = 0, v0 = w[0], same = 0;
++			for (uint32_t i = 0; i < sz / 4; i++) {
++				nz += w[i] != 0;
++				same += w[i] == v0;
++			}
++			printf("MARBLE GPU: replay: region %llx+%x: %u nonzero words, %u equal to the first (%08x); %08x %08x %08x %08x %08x %08x %08x %08x\n",
++			    a, sz, nz, same, v0, w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7]);
++		}
++	}
+ 	return r;
+ }
+ 

@@ -4,21 +4,30 @@
  * a7xx command stream; tools/gpureplay/rd2adt.py packs it for the kernel.
  *
  * 64x64 RGBA8 renderbuffer: clear to red, draw a green triangle covering the
- * lower-left half (x + y < 64), glFinish.
+ * lower-left half (x + y < 64), glFinish. Built with -DTEXTURED, the
+ * triangle samples a 4x4 green texture instead (texture path check).
  */
 #include <EGL/egl.h>
 #include <EGL/eglext.h>
 #include <GLES2/gl2.h>
 #include <GLES2/gl2ext.h>
 #include <stdio.h>
+#include <stdint.h>
 #include <stdlib.h>
 
 static const char *vs_src =
    "attribute vec2 pos;\n"
    "void main() { gl_Position = vec4(pos, 0.0, 1.0); }\n";
+#ifdef TEXTURED
+static const char *fs_src =
+   "precision mediump float;\n"
+   "uniform sampler2D t;\n"
+   "void main() { gl_FragColor = texture2D(t, vec2(0.5, 0.5)); }\n";
+#else
 static const char *fs_src =
    "precision mediump float;\n"
    "void main() { gl_FragColor = vec4(0.0, 1.0, 0.0, 1.0); }\n";
+#endif
 
 static GLuint
 shader(GLenum type, const char *src)
@@ -83,6 +92,18 @@ main(void)
    glVertexAttribPointer(0, 2, GL_FLOAT, GL_FALSE, 0, 0);
    glEnableVertexAttribArray(0);
 
+#ifdef TEXTURED
+   static uint32_t texels[16];
+   for (int i = 0; i < 16; i++)
+      texels[i] = 0xff00ff00; /* RGBA8 bytes: r 0, g ff, b 0, a ff */
+   GLuint tex;
+   glGenTextures(1, &tex);
+   glBindTexture(GL_TEXTURE_2D, tex);
+   glTexImage2D(GL_TEXTURE_2D, 0, GL_RGBA, 4, 4, 0, GL_RGBA, GL_UNSIGNED_BYTE, texels);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MIN_FILTER, GL_NEAREST);
+   glTexParameteri(GL_TEXTURE_2D, GL_TEXTURE_MAG_FILTER, GL_NEAREST);
+   glUniform1i(glGetUniformLocation(p, "t"), 0);
+#endif
    glViewport(0, 0, 64, 64);
    glClearColor(1, 0, 0, 1);
    glClear(GL_COLOR_BUFFER_BIT);
