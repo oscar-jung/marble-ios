@@ -232,3 +232,9 @@ G0 ─┬─ G1 (커널 Adreno) ── G2 (user client + Mesa) ──┐
 - **backboardd의 실제 draw 트래픽 (sb-2, 5분)**: `setVertexBuffer:offset:atIndex:` 613, `setRenderPipelineState:` 473, **`drawIndexedPrimitives:…` 445**, `setFragmentBuffer:` 409, `setVertexBufferOffset:` 395, `setFragmentTexture:` 327, `setScissorRect:` 295, `setFragmentSamplerState:` 274, `endEncoding` 230, `setViewport:` 212, `setFragmentBufferOffset:` 100, **`drawPrimitives:…` 76**; 블릿 `copyFromTexture` 16, `generateMipmaps` 3
   - → G5에서 구현할 렌더 인코더 범위: 정점/조각 버퍼(+오프셋), 조각 텍스처/샘플러, 파이프라인, viewport/scissor, 인덱스/비인덱스 draw. 깊이/스텐실, 계산 인코더는 CA 기본 경로엔 거의 없음 (MPS/Siri 쪽은 계산 파이프라인 사용)
 
+### 2026-11-22 — **POCO F5에 iOS 16.7.16 잠금화면 표시** ✅ (`build-local/logs/ui-1.log`)
+
+- `make -C shim xnu-ui` (CoreAnimation 소프트웨어 렌더링, Metal 프로브 없음, `sweettouch=0 sweetkeys=0`) → 폰 화면에 **iOS 잠금화면** (사용자 육안 확인)
+- 로그: SpringBoard/backboardd 크래시 없음, SpringBoard IOSurface 6개, `SWEET FB: display on → off → on` (backboardd RequestPowerChange), 1125x2436 논리 화면을 1080x2400 패널에 가운데 크롭, 10 Hz 갱신
+- G0(소프트웨어 화면 기준선) 완료. 터치/버튼은 아직 꺼져 있음 (marble용 GT9916S SPI 터치·PMIC 키 드라이버 필요)
+
