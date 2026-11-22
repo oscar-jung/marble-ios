@@ -1,0 +1,419 @@
+--- a/bsd/dev/marble_gpu.c
++++ b/bsd/dev/marble_gpu.c
+@@ -16,7 +16,10 @@
+  *      block: firmware icache at GMU VA 0x4000, prealloc/log/HFI at 0x6000xxxx
+  *   5. GMU boot as Linux a6xx_gmu.c does for a7xx (RSC/PDC, firmware into
+  *      ITCM/DTCM/icache, boot registers, CM3 out of reset, FW_INIT_RESULT)
+- * The GX domain, HFI and the CP come in later steps.
++ *   6. HFI as a6xx_hfi.c: queue table, perf table (RPMh ARC votes from
++ *      AOP's cmd-db and the DT GPU levels), A730 bw table, core fw start,
++ *      start; then OOB GPU_SET, after which the GMU powers GX
++ * SQE and the CP come in later steps.
+  *
+  * Register offsets: Linux drivers/clk/qcom/gpucc-sm8450.c, gcc-sm8450.c,
+  * gdsc.c, drivers/gpu/drm/msm/adreno/a6xx_gmu.c and a6xx_gmu.xml (ukee's
+@@ -679,8 +682,382 @@
+ 	    gmu_rd(GMU_CORE_FW_VERSION), gmu_rd(GMU_GENERAL_9), log[0], log[1], log[2], log[3]);
+ 	smmu_fault_report("after gmu start");
+ 	return (r & mask) == want ? 0 : -1;
++}
++
++/* ---- 6. cmd-db (AOP's RPMh resource dictionary) ---- */
++
++/*
++ * drivers/soc/qcom/cmd-db.c layout: header (version, magic db 30 03 0c,
++ * 8 slave headers {slv_id, header_offset, data_offset, cnt, version, 3 x
++ * reserved} as u16, checksum, reserved) = 144 bytes, then data; entries
++ * {id[8], priority[2], addr, len u16, offset u16} = 24 bytes at
++ * data + header_offset, aux data at data + data_offset + offset.
++ * ukee DT: aop_cmd_db_region@80860000, 0x20000, no-map.
++ */
++#define CMD_DB_BASE		0x80860000UL
++#define CMD_DB_SIZE		0x20000u
++
++static vm_offset_t cmddb;
++
++static uint16_t
++le16(const volatile uint8_t *p)
++{
++	return (uint16_t)(p[0] | p[1] << 8);
++}
++
++/* Returns the entry address (0 if absent); aux data pointer and length if asked. */
++static uint32_t
++cmddb_lookup(const char *name, const volatile uint8_t **aux, uint32_t *aux_len)
++{
++	const volatile uint8_t *db = (const volatile uint8_t *)cmddb;
++	char id[8] = { 0 };
++
++	for (uint32_t k = 0; k < 8 && name[k]; k++) {
++		id[k] = name[k];
++	}
++	for (int s = 0; s < 8; s++) {
++		const volatile uint8_t *h = db + 8 + 16 * s;
++		uint32_t hoff = le16(h + 2), doff = le16(h + 4), cnt = le16(h + 6);
++		for (uint32_t e = 0; e < cnt; e++) {
++			const volatile uint8_t *ent = db + 144 + hoff + 24 * e;
++			if ((uintptr_t)(ent + 24) > (uintptr_t)db + CMD_DB_SIZE) {
++				break;
++			}
++			int match = 1;
++			for (int k = 0; k < 8; k++) {
++				if (ent[k] != (uint8_t)id[k]) {
++					match = 0;
++					break;
++				}
++			}
++			if (!match) {
++				continue;
++			}
++			uint32_t addr = (uint32_t)le16(ent + 16) | (uint32_t)le16(ent + 18) << 16;
++			if (aux) {
++				*aux = db + 144 + doff + le16(ent + 22);
++				*aux_len = le16(ent + 20);
++			}
++			return addr;
++		}
++	}
++	return 0;
++}
++
++/* ARC level list "xx.lvl": u16 levels, ends early at a zero after the first. */
++static int
++cmddb_arc(const char *name, uint16_t *lv, int max)
++{
++	const volatile uint8_t *aux = NULL;
++	uint32_t len = 0;
++	if (!cmddb_lookup(name, &aux, &len) || !aux || len < 2) {
++		return 0;
++	}
++	int n = 0;
++	for (uint32_t i = 0; i + 1 < len && n < max; i += 2) {
++		uint16_t v = le16(aux + i);
++		if (n > 0 && v == 0) {
++			break;
++		}
++		lv[n++] = v;
++	}
++	return n;
++}
++
++/* ---- 7. HFI (a6xx_hfi.c): queues, messages, GX on through OOB ---- */
++
++#define GMU_GMU2HOST_INTR_CLR	0x1f991
++#define GMU_GMU2HOST_INTR_INFO	0x1f992
++#define GMU_GMU2HOST_INTR_MASK	0x1f993
++#define GMU_HOST2GMU_INTR_SET	0x1f994
++#define GMU_SPTPRAC_PWR_CLK_STATUS 0x1f8d0
++#define INTR_MSGQ		(1u << 0)
++#define OOB_GPU_SET_REQ		30
++#define OOB_GPU_SET_ACK		31
++#define GPUCC_GX_GDSCR		0x905c
++
++#define HFI_H2F_MSG_BW_TABLE	3
++#define HFI_H2F_MSG_PERF_TABLE	4
++#define HFI_H2F_MSG_START	10
++#define HFI_H2F_MSG_CORE_FW_START 14
++#define HFI_H2F_MSG_GX_BW_PERF_VOTE 30
++#define HFI_F2H_MSG_ERROR	100
++
++struct hfi_qhdr {
++	uint32_t status, iova, type, size, msg_size, dropped;
++	uint32_t rx_watermark, tx_watermark, rx_request, tx_request, read_index, write_index;
++};
++
++static volatile uint32_t *hfi_q[3];
++static volatile struct hfi_qhdr *hfi_h;
++static uint32_t hfi_seq;
++
++static void
++hfi_init(void)
++{
++	volatile uint32_t *t = (volatile uint32_t *)(gm + GM_HFI);
++	hfi_h = (volatile struct hfi_qhdr *)(gm + GM_HFI + 24);
++	t[0] = 0;                                       /* version */
++	t[1] = 24 + 3 * sizeof(struct hfi_qhdr);        /* size (bytes, as Linux) */
++	t[2] = 24 >> 2;                                 /* first queue header, dwords */
++	t[3] = sizeof(struct hfi_qhdr) >> 2;
++	t[4] = 3;
++	t[5] = 3;
++	for (uint32_t i = 0; i < 3; i++) {
++		volatile struct hfi_qhdr *h = &hfi_h[i];
++		hfi_q[i] = (volatile uint32_t *)(gm + GM_HFI + 0x1000 * (i + 1));
++		h->iova = GMU_VA_HFI + 0x1000 * (i + 1);
++		h->type = 10u << 8 | i;
++		h->status = 1;
++		h->size = 0x1000 >> 2;
++		h->msg_size = 0;
++		h->dropped = 0;
++		h->rx_watermark = 1;
++		h->tx_watermark = 1;
++		h->rx_request = 1;
++		h->tx_request = 0;
++		h->read_index = 0;
++		h->write_index = 0;
++	}
++}
++
++/* Shared with the GMU through a non-cacheable mapping: flush around every access. */
++static void hfi_sync(void) { FlushPoC_DcacheRegion(gm + GM_HFI, 0x4000); }
++
++static int
++hfi_send(uint32_t id, uint32_t *msg, uint32_t bytes, const char *name)
++{
++	uint32_t dw = bytes >> 2, seq = ++hfi_seq % 0xfff;
++	volatile struct hfi_qhdr *h = &hfi_h[0];
++
++	msg[0] = seq << 20 | 0u << 16 | dw << 8 | id;
++	hfi_sync();
++	uint32_t w = h->write_index;
++	for (uint32_t i = 0; i < dw; i++) {
++		hfi_q[0][w] = msg[i];
++		w = (w + 1) % h->size;
++	}
++	for (; w % 4; w = (w + 1) % h->size) {
++		hfi_q[0][w] = 0xfafafafa;
++	}
++	hfi_sync();
++	h->write_index = w;
++	hfi_sync();
++	gmu_wr(GMU_HOST2GMU_INTR_SET, 1);
++
++	for (uint32_t t = 0; t < 1000000; t += 100) {
++		if (gmu_rd(GMU_GMU2HOST_INTR_INFO) & INTR_MSGQ) {
++			gmu_wr(GMU_GMU2HOST_INTR_CLR, INTR_MSGQ);
++			/* read responses until ours */
++			volatile struct hfi_qhdr *r = &hfi_h[1];
++			for (;;) {
++				hfi_sync();
++				uint32_t ri = r->read_index;
++				if (ri == r->write_index) {
++					break;
++				}
++				uint32_t hdr = hfi_q[1][ri], n = (hdr >> 8) & 0xff, resp[19] = { 0 };
++				for (uint32_t i = 0; i < n; i++) {
++					if (i < 19) {
++						resp[i] = hfi_q[1][ri];
++					}
++					ri = (ri + 1) % r->size;
++				}
++				ri = ((ri + 3) & ~3u) % r->size;
++				r->read_index = ri;
++				hfi_sync();
++				if ((hdr & 0xff) == HFI_F2H_MSG_ERROR) {
++					printf("MARBLE GPU: hfi: GMU firmware error %u\n", resp[1]);
++					continue;
++				}
++				if (((resp[1] >> 20) & 0xfff) == seq) {
++					printf("MARBLE GPU: hfi %s (id %u seq %u, %u dw) -> %s %u after %u us\n", name, id, seq, dw,
++					    resp[2] ? "ERROR" : "ack", resp[2], t);
++					return resp[2] ? -1 : 0;
++				}
++			}
++		}
++		delay(100);
++	}
++	printf("MARBLE GPU: hfi %s (id %u seq %u): no response, intr_info %08x, cmd q r/w %u/%u\n", name, id, seq,
++	    gmu_rd(GMU_GMU2HOST_INTR_INFO), h->read_index, h->write_index);
++	return -1;
+ }
+ 
++/* qcom,gpu-pwrlevels of the ukee DT (Hz, RPMh level), ascending; index 0 is "off" */
++static const uint32_t gpu_freq[] = { 0, 220000000, 285000000, 324000000, 364800000, 438900000, 515000000, 580000000 };
++static const uint16_t gpu_level[] = { 0, 0x30, 0x38, 0x40, 0x50, 0x60, 0x80, 0x90 };
++#define NGPU (sizeof(gpu_freq) / sizeof(gpu_freq[0]))
++/* GMU: off and the 200 MHz set up in cx_power_on (LOW_SVS) */
++static const uint32_t gmu_freq[] = { 0, 200000000 };
++static const uint16_t gmu_level[] = { 0, 0x40 };
++
++static int
++arc_vote(const uint16_t *pri, int npri, const uint16_t *sec, int nsec, uint16_t level, uint32_t *vote)
++{
++	int p = 0, s = 0;
++	while (p < npri && pri[p] < level) {
++		p++;
++	}
++	if (p == npri) {
++		return -1;
++	}
++	while (s < nsec - 1 && sec[s] < pri[p]) {
++		s++;
++	}
++	*vote = (uint32_t)pri[p] << 16 | (uint32_t)s << 8 | (uint32_t)p;
++	return 0;
++}
++
++static int
++hfi_start(void)
++{
++	uint16_t gfx[16], mx[16], cx[16], gmxc[16];
++	cmddb = ml_io_map(CMD_DB_BASE, CMD_DB_SIZE);
++	const volatile uint8_t *db = (const volatile uint8_t *)cmddb;
++	printf("MARBLE GPU: cmd-db version %08x magic %02x%02x%02x%02x\n", (uint32_t)le16(db) | (uint32_t)le16(db + 2) << 16,
++	    db[4], db[5], db[6], db[7]);
++	int ngfx = cmddb_arc("gfx.lvl", gfx, 16), nmx = cmddb_arc("mx.lvl", mx, 16);
++	int ncx = cmddb_arc("cx.lvl", cx, 16), ngmxc = cmddb_arc("gmxc.lvl", gmxc, 16);
++	printf("MARBLE GPU: cmd-db arcs: gfx %d mx %d cx %d gmxc %d; SH0 %x MC0 %x ACV %x CN0 %x\n", ngfx, nmx, ncx, ngmxc,
++	    cmddb_lookup("SH0", NULL, NULL), cmddb_lookup("MC0", NULL, NULL), cmddb_lookup("ACV", NULL, NULL),
++	    cmddb_lookup("CN0", NULL, NULL));
++	if (!ngfx || !nmx || !ncx) {
++		return -1;
++	}
++	printf("MARBLE GPU: gfx.lvl %u %u %u %u %u %u %u %u ...\n", gfx[0], gfx[1], gfx[2], gfx[3], gfx[4], gfx[5], gfx[6], gfx[7]);
++
++	/* perf table (struct a6xx_hfi_msg_perf_table): header, 2 counts, 16 x {vote, acd, freq kHz}, 4 x {vote, freq kHz} */
++	uint32_t perf[3 + 16 * 3 + 4 * 2] = { 0 };
++	perf[1] = NGPU;
++	perf[2] = 2;
++	for (uint32_t i = 0; i < NGPU; i++) {
++		if (ngmxc ? arc_vote(gfx, ngfx, gmxc, ngmxc, gpu_level[i], &perf[3 + 3 * i]) :
++		    arc_vote(gfx, ngfx, mx, nmx, gpu_level[i], &perf[3 + 3 * i])) {
++			printf("MARBLE GPU: gpu level %u not in gfx.lvl\n", gpu_level[i]);
++			return -1;
++		}
++		perf[3 + 3 * i + 1] = 0xffffffff;
++		perf[3 + 3 * i + 2] = gpu_freq[i] / 1000;
++	}
++	for (uint32_t i = 0; i < 2; i++) {
++		if (arc_vote(cx, ncx, mx, nmx, gmu_level[i], &perf[3 + 48 + 2 * i])) {
++			return -1;
++		}
++		perf[3 + 48 + 2 * i + 1] = gmu_freq[i] / 1000;
++	}
++	printf("MARBLE GPU: gx votes %08x %08x %08x .. %08x, cx votes %08x %08x\n", perf[3], perf[6], perf[9],
++	    perf[3 + 3 * (NGPU - 1)], perf[51], perf[53]);
++	if (hfi_send(HFI_H2F_MSG_PERF_TABLE, perf, sizeof(perf), "perf table")) {
++		return -1;
++	}
++
++	/* bw table (struct a6xx_hfi_msg_bw_table), a730_build_bw_table */
++	static const uint32_t ddr[12][3] = {
++		{ 0x40000000, 0x40000000, 0x40000000 }, { 0x600002e8, 0x600003d0, 0x60000008 },
++		{ 0x6000068d, 0x6000089a, 0x60000008 }, { 0x600007f2, 0x60000a6e, 0x60000008 },
++		{ 0x600009e5, 0x60000cfd, 0x60000008 }, { 0x60000b29, 0x60000ea6, 0x60000008 },
++		{ 0x60001698, 0x60001da8, 0x60000008 }, { 0x600018d2, 0x60002093, 0x60000008 },
++		{ 0x60001e66, 0x600027e6, 0x60000008 }, { 0x600027c2, 0x6000342f, 0x60000008 },
++		{ 0x60002e71, 0x60003cf5, 0x60000008 }, { 0x600030ae, 0x60003fe5, 0x60000008 },
++	};
++	uint32_t bw[6 + 6 + 12 + 8 + 16 * 8] = { 0 };
++	bw[1] = 12;                     /* bw_level_num */
++	bw[2] = 1;                      /* cnoc_cmds_num */
++	bw[3] = 3;                      /* ddr_cmds_num */
++	bw[4] = 0x1;                    /* cnoc_wait_bitmask */
++	bw[5] = 0x7;                    /* ddr_wait_bitmask */
++	bw[6] = cmddb_lookup("CN0", NULL, NULL);        /* cnoc_cmds_addrs[0] */
++	bw[12] = 0x40000000;            /* cnoc_cmds_data[0][0] */
++	bw[18] = 0x60000001;            /* cnoc_cmds_data[1][0] */
++	bw[24] = cmddb_lookup("SH0", NULL, NULL);       /* ddr_cmds_addrs[] */
++	bw[25] = cmddb_lookup("MC0", NULL, NULL);
++	bw[26] = cmddb_lookup("ACV", NULL, NULL);
++	for (int l = 0; l < 12; l++) {
++		for (int k = 0; k < 3; k++) {
++			bw[32 + 8 * l + k] = ddr[l][k];
++		}
++	}
++	if (!bw[6] || !bw[24] || !bw[25] || !bw[26] || hfi_send(HFI_H2F_MSG_BW_TABLE, bw, sizeof(bw), "bw table")) {
++		return -1;
++	}
++	uint32_t m2[2] = { 0, 0 };
++	if (hfi_send(HFI_H2F_MSG_CORE_FW_START, m2, sizeof(m2), "core fw start")) {
++		return -1;
++	}
++	uint32_t m1[1] = { 0 };
++	if (hfi_send(HFI_H2F_MSG_START, m1, sizeof(m1), "start")) {
++		return -1;
++	}
++	/*
++	 * a6xx_gmu_set_initial_freq -> a6xx_hfi_set_freq: the GPU level the GMU
++	 * votes when it powers GX. Without it OOB GPU_SET never completed
++	 * (hfi-1/2: GX GDSC requested on, power-up never completes, RSC idle).
++	 * Lowest real level (index 1, 220 MHz); bw index 0 as Linux for A730.
++	 */
++	uint32_t pv[4] = { 0, 1 /* ack_type: blocking */, 1 /* perf index */, 0 /* bw index */ };
++	return hfi_send(HFI_H2F_MSG_GX_BW_PERF_VOTE, pv, sizeof(pv), "gx bw/perf vote");
++}
++
++/* What the GMU and its RSC are doing (OOB timeout diagnostics). */
++static void
++gmu_dump_state(void)
++{
++	vm_offset_t rscc = ml_io_map(RSCC_BASE, 0x10000);
++#define RS(o) rd(rscc, (o) << 2)
++	printf("MARBLE GPU: rsc status0 %08x seq_busy %08x tcs0-3 %08x %08x %08x %08x, gmu rpmh_ctrl %08x nap %08x\n",
++	    RS(0x0004), RS(0x0101), RS(0x0346), RS(0x03ee), RS(0x0496), RS(0x053e), gmu_rd(0x1f8e8), gmu_rd(0x1f8e4));
++#undef RS
++	FlushPoC_DcacheRegion(gm + GM_LOG, 0x4000);
++	const uint32_t *lg = (const uint32_t *)(gm + GM_LOG);
++	for (int i = 0; i < 64; i += 8) {
++		printf("MARBLE GPU: gmu log %03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", i * 4, lg[i], lg[i + 1],
++		    lg[i + 2], lg[i + 3], lg[i + 4], lg[i + 5], lg[i + 6], lg[i + 7]);
++	}
++	hfi_sync();
++	volatile struct hfi_qhdr *d = &hfi_h[2];
++	printf("MARBLE GPU: hfi debug queue r/w %u/%u, response r/w %u/%u\n", d->read_index, d->write_index,
++	    hfi_h[1].read_index, hfi_h[1].write_index);
++	for (uint32_t i = 0; i < d->write_index && i < 64; i += 8) {
++		const volatile uint32_t *q = hfi_q[2] + i;
++		printf("MARBLE GPU: hfi dbg %03x: %08x %08x %08x %08x %08x %08x %08x %08x\n", i, q[0], q[1], q[2], q[3], q[4],
++		    q[5], q[6], q[7]);
++	}
++}
++
++static int
++gx_on(void)
++{
++	uint32_t gx = rd(gpucc, GPUCC_GX_GDSCR), gxcfg = rd(gpucc, GPUCC_GX_GDSCR + 4);
++	printf("MARBLE GPU: gx gdscr %08x cfg %08x, sptprac %08x (before OOB)\n", gx, gxcfg, gmu_rd(GMU_SPTPRAC_PWR_CLK_STATUS));
++	gmu_wr(GMU_HOST2GMU_INTR_SET, 1u << OOB_GPU_SET_REQ);
++	uint32_t t, v = 0;
++	for (t = 0; t < 1000000; t += 100) {
++		v = gmu_rd(GMU_GMU2HOST_INTR_INFO);
++		if (v & (1u << OOB_GPU_SET_ACK)) {
++			break;
++		}
++		delay(100);
++	}
++	gmu_wr(GMU_GMU2HOST_INTR_CLR, 1u << OOB_GPU_SET_ACK);
++	int ok = (v & (1u << OOB_GPU_SET_ACK)) != 0;
++	printf("MARBLE GPU: OOB GPU_SET %s after %u us (intr_info %08x)\n", ok ? "acked" : "TIMEOUT", t, v);
++	if (!ok) {
++		gmu_dump_state();
++	}
++	gx = rd(gpucc, GPUCC_GX_GDSCR);
++	gxcfg = rd(gpucc, GPUCC_GX_GDSCR + 4);
++	printf("MARBLE GPU: gx gdscr %08x cfg %08x (power up complete %u), sptprac %08x\n", gx, gxcfg, (gxcfg >> 16) & 1,
++	    gmu_rd(GMU_SPTPRAC_PWR_CLK_STATUS));
++	if (!ok || !((gxcfg >> 16) & 1)) {
++		return -1;
++	}
++	/* First GX-domain reads: RBBM_STATUS (0x210), RBBM_INT_0_STATUS (0x201), CP_SQE_INSTR_BASE (0x830) */
++	printf("MARBLE GPU: GX ON - rbbm_status %08x int0 %08x cp_sqe_base %08x\n", rd(gpu, 0x210 << 2), rd(gpu, 0x201 << 2),
++	    rd(gpu, 0x830 << 2));
++	return 0;
++}
++
+ void
+ marble_gpu_probe(void)
+ {
+@@ -721,11 +1098,20 @@
+ 		printf("MARBLE GPU: no GMU SMMU context, stopping\n");
+ 		return;
+ 	}
++	hfi_init();
++	gmu_wr(GMU_GMU2HOST_INTR_CLR, 0xffffffff);
++	gmu_wr(GMU_GMU2HOST_INTR_MASK, ~(INTR_MSGQ | (1u << OOB_GPU_SET_ACK)));
+ 	int b = gmu_boot(gmufw, gmu_len);
++	printf("MARBLE GPU: step 2 %s\n", b ? "FAILED" : "done");
++	int h = b ? -1 : hfi_start();
++	printf("MARBLE GPU: step 3a (HFI) %s\n", b ? "skipped" : h ? "FAILED" : "done");
++	int g = h ? -1 : gx_on();
++	printf("MARBLE GPU: step 3b (GX on) %s\n", h ? "skipped" : g ? "FAILED" : "done");
++	smmu_fault_report("after step 3");
+ 	if (on < 2) {
+ 		/* marblegpu=1: put the CM3 back in reset (nothing serves it yet); =2 leaves it running */
+ 		gmu_wr(GMU_CM3_SYSRESET, 1);
+ 	}
+-	printf("MARBLE GPU: step 2 %s, cm3 %s\n", b ? "FAILED" : "done", on < 2 ? "back in reset" : "left running");
++	printf("MARBLE GPU: cm3 %s\n", on < 2 ? "back in reset" : "left running");
+ }
+ #endif

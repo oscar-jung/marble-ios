@@ -138,3 +138,15 @@ G0 ─┬─ G1 (커널 Adreno) ── G2 (user client + Mesa) ──┐
 - 부팅 레지스터: FAL 투표, CX_MISC TCM 유지, BOOT_CONFIG 2, HFI 테이블 주소, AHB fence (0x32/0x8a0), CM3_CFG 0x4052, chipid 0x07030200 (A725 0x07030002를 GMU 형식으로), log 주소, GBIF QSB 0x71620 ×4, SYS_BUS/ICACHE/DCACHE_CONFIG 1
 - 다음 (G1 3단계): **HFI** — 큐 테이블 초기화(지금은 0), HFI 시작, GMU에 GX 전원(OOB GPU set) 요청 → GX GDSC/GFX 레일 켜짐 확인 → GPU 레지스터(RBBM) 읽기. 그다음 SQE 로드 + CP 시작 + zap(CP_SET_SECURE_MODE)
 
+### 2026-11-22 — G1 3단계 (XNU 1013): HFI + GX 전원 ✅ (`build-local/logs/hfi-1..3.log`)
+
+- `xnu/marble-patches/1013-marble-gmu-hfi-gx.patch` (1012 위에)
+- **cmd-db** (`0x80860000`, AOP의 RPMh 리소스 사전, magic `db30030c`) 직접 파싱: `gfx.lvl` 14개 (0 48 56 64 80 96 128 144 …), `mx.lvl` 9, `cx.lvl` 10, `gmxc.lvl` 없음; BCM 주소 SH0 0x50004, MC0 0x50000, ACV 0x50058, CN0 0x50038
+- **HFI** (Linux a6xx_hfi.c): 큐 테이블 (명령/응답/디버그, 각 4 KiB, GMU 부팅 전에 초기화) → perf table (DT GPU 레벨 220–580 MHz 7개 + off, GMU 200 MHz; ARC 투표 `00300201` … `00900207`) → A730 bw table (12 레벨) → core fw start → start → **GX_BW_PERF_VOTE** (perf 1 = 220 MHz, bw 0). 전부 ack 0, 100–300 µs
+- **OOB GPU_SET** (요청 bit 30 / ack bit 31):
+  - 처음엔 perf vote 없이 보냄 → 1초 동안 ack 없음. GMU가 GX GDSC를 켜기 시작(`0x0022f001` → `0x68222000`)했지만 power-up 미완료, GMU RSC TCS는 전부 idle → GMU가 GFX 레일 투표를 안 한 것
+  - Linux처럼 HFI 시작 직후 `GX_BW_PERF_VOTE`를 보내니 → **100 µs 만에 ack**
+- **GX 켜짐**: GX GDSCR `0xf8222800` (PWR_ON), CFG power-up complete = 1, SPTPRAC 상태 0. **GPU 코어 레지스터 첫 읽기**: `RBBM_STATUS` = 0x00000001, `RBBM_INT_0_STATUS` = 0, `CP_SQE_INSTR_BASE` = 0
+- `marblegpu=1`은 끝나면 CM3를 다시 리셋 (GX는 켜진 채)
+- 다음 (G1 4단계): SQE(`a730_sqe.fw`)를 GPU 메모리에 올리고 CP 시작 → 링버퍼에 NOP + 메모리 쓰기 → zap (`CP_SET_SECURE_MODE`) → GPU용 SMMU 컨텍스트(스트림 0, gfx3d_user)도 필요
+
