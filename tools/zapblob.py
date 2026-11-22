@@ -24,16 +24,9 @@ PT_LOAD = 1
 MDT_TYPE_MASK, MDT_TYPE_HASH, MDT_RELOCATABLE = 7 << 24, 2 << 24, 1 << 27
 
 
-def main() -> None:
-    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
-    ap.add_argument("base", help="path without extension, e.g. build-local/fw/gpu/a730_zap")
-    ap.add_argument("out")
-    ap.add_argument("--region", type=lambda s: int(s, 0), default=0x8B91A000)
-    ap.add_argument("--region-size", type=lambda s: int(s, 0), default=0x2000)
-    ap.add_argument("--pas", type=int, default=13)
-    a = ap.parse_args()
-
-    mdt = open(a.base + ".mdt", "rb").read()
+def pack(base, region=0x8B91A000, region_size=0x2000, pas=13):
+    """MARBLZAP blob bytes and a one-line summary."""
+    mdt = open(base + ".mdt", "rb").read()
     if mdt[:4] != b"\x7fELF" or mdt[4] != 1:
         sys.exit("not a 32-bit ELF .mdt")
     phoff, = struct.unpack_from("<I", mdt, 28)
@@ -47,7 +40,7 @@ def main() -> None:
     if ehdr_size + hp[4] == len(mdt):
         hash_data = mdt[ehdr_size:]
     else:
-        hash_data = open(f"{a.base}.b{hash_i:02d}", "rb").read()[:hp[4]]
+        hash_data = open(f"{base}.b{hash_i:02d}", "rb").read()[:hp[4]]
     meta = mdt[:ehdr_size] + hash_data
 
     loads = [(i, p) for i, p in enumerate(phdrs)
@@ -61,8 +54,8 @@ def main() -> None:
     if not reloc:
         sys.exit("image is not relocatable (fixed p_paddr); not handled")
     mem_size = hi - lo
-    if mem_size > a.region_size:
-        sys.exit(f"image needs {mem_size:#x} bytes, region has {a.region_size:#x}")
+    if mem_size > region_size:
+        sys.exit(f"image needs {mem_size:#x} bytes, region has {region_size:#x}")
 
     segs, datas = [], []
     for i, p in loads:
@@ -72,7 +65,7 @@ def main() -> None:
             if p[1] + fs <= len(mdt):
                 data = mdt[p[1]:p[1] + fs]
             else:
-                data = open(f"{a.base}.b{i:02d}", "rb").read()
+                data = open(f"{base}.b{i:02d}", "rb").read()
             if len(data) != fs:
                 sys.exit(f"segment {i}: {len(data)} bytes, phdr says {fs}")
         segs.append([p[3] - lo, fs, p[5], 0])
@@ -87,12 +80,24 @@ def main() -> None:
         blob += d
     for n, s in enumerate(segs):
         struct.pack_into("<4I", blob, 64 + 16 * n, *s)
-    struct.pack_into("<8sIIQIIIIII", blob, 0, b"MARBLZAP", 1, a.pas, a.region, a.region_size,
+    struct.pack_into("<8sIIQIIIIII", blob, 0, b"MARBLZAP", 1, pas, region, region_size,
                      mem_size, meta_off, len(meta), len(segs), 0)
     struct.pack_into("<I", blob, 44, zlib.crc32(bytes(blob[64:])))
+    return bytes(blob), (f"pas {pas}, meta {len(meta)} B, mem_setup {region:#x}+{mem_size:#x}, "
+                         + ", ".join(f"seg +{s[0]:#x} {s[1]:#x}/{s[2]:#x}" for s in segs))
+
+
+def main() -> None:
+    ap = argparse.ArgumentParser(description=__doc__.splitlines()[0])
+    ap.add_argument("base", help="path without extension, e.g. build-local/fw/gpu/a730_zap")
+    ap.add_argument("out")
+    ap.add_argument("--region", type=lambda s: int(s, 0), default=0x8B91A000)
+    ap.add_argument("--region-size", type=lambda s: int(s, 0), default=0x2000)
+    ap.add_argument("--pas", type=int, default=13)
+    a = ap.parse_args()
+    blob, info = pack(a.base, a.region, a.region_size, a.pas)
     open(a.out, "wb").write(blob)
-    print(f"{a.out}: pas {a.pas}, meta {len(meta)} B, mem_setup {a.region:#x}+{mem_size:#x}, "
-          + ", ".join(f"seg +{s[0]:#x} {s[1]:#x}/{s[2]:#x}" for s in segs))
+    print(f"{a.out}: {info}")
 
 
 if __name__ == "__main__":

@@ -1,0 +1,398 @@
+--- a/bsd/conf/files
++++ b/bsd/conf/files
+@@ -111,6 +111,7 @@
+ bsd/dev/sweet_rpmh.c			standard
+ bsd/dev/sweet_spmi.c			standard
+ bsd/dev/sweet_usb.c			standard
++bsd/dev/marble_gpu.c			standard
+ bsd/dev/mem.c				standard
+ bsd/dev/munge.c 			optional config_requires_u32_munging
+ bsd/dev/unix_startup.c			standard
+--- a/iokit/bsddev/IOKitBSDInit.cpp	2026-11-22 09:45:29
++++ b/iokit/bsddev/IOKitBSDInit.cpp	2026-11-22 09:45:29
+@@ -38,6 +38,7 @@
+ 
+ #if defined(SWEET_BOARD_MARBLE)
+ extern "C" void sweet_usb_probe(void);
++extern "C" void marble_gpu_probe(void);
+ #endif
+ extern "C" {
+ #include <libkern/amfi/amfi.h>
+@@ -777,6 +778,8 @@
+ 	{
+ 		/* marble: USB console log (sweetusb=3) for any root, before it is looked up */
+ 		sweet_usb_probe();
++		/* marble: Adreno bring-up (marblegpu=1), logged over USB (docs/gpu-plan.md G1) */
++		marble_gpu_probe();
+ 	}
+ #endif
+ 	if (strcmp(rdBootVar, "ufsroot0") == 0) {
+--- /dev/null
++++ b/bsd/dev/marble_gpu.c
+@@ -0,0 +1,366 @@
++/*
++ * marble (POCO F5, SM7475): Adreno 725 bring-up, step 1 (docs/gpu-plan.md G1).
++ * Boot-arg marblegpu=1; runs once from IOFindBSDRoot, after the USB log is up.
++ *
++ *   1. zap shader to TrustZone (SCM PAS 13), as the shim's zap test proved:
++ *      PAS_INIT_IMAGE / PAS_MEM_SETUP / copy / PAS_AUTH_AND_RESET into the DT
++ *      gpu_microcode_region (0x8b91a000, 8 KiB, reserved no-map, outside
++ *      XNU's memory); the metadata goes in the region's last page (TZ wants
++ *      it below 4 GiB, all of XNU's memory is above)
++ *   2. GPU clocks from GCC (gpll0 votes, memnoc/snoc_dvm/axi branches) and
++ *      the GPU_CC CX GDSC, then the GPU_CC branches the GMU needs (ahb, cxo,
++ *      cx_gmu at 200 MHz from GPLL0 div, hub_cx_int, smmu vote)
++ *   3. read-only sanity of the CX-domain GMU registers, and the layout of the
++ *      GMU firmware (which blocks go to ITCM / DTCM / GMU memory)
++ * The GX domain, GMU boot and the CP come in later steps.
++ *
++ * Register offsets: Linux drivers/clk/qcom/gpucc-sm8450.c, gcc-sm8450.c,
++ * gdsc.c, drivers/gpu/drm/msm/adreno/a6xx_gmu.c and a6xx_gmu.xml (ukee's
++ * GPU_CC is waipio's: Android loads gpucc-waipio for 0x3d90000). GMU
++ * register offsets are dwords from the GPU base 0x3d00000.
++ * Firmware comes from the ADT /arm-io/marble-gpu (tools/mkadt_marble.py --gpu-fw).
++ */
++#if defined(ARM64_BOARD_CONFIG_SWEET) && defined(SWEET_BOARD_MARBLE)
++#include <sys/param.h>
++#include <sys/systm.h>
++#include <kern/clock.h>
++#include <machine/machine_routines.h>
++#include <arm/caches_internal.h>
++#include <vm/pmap.h>
++#include <pexpert/pexpert.h>
++#include <pexpert/device_tree.h>
++
++extern vm_offset_t ml_io_map(vm_offset_t, vm_size_t);
++void marble_gpu_probe(void);
++
++#define GCC_BASE		0x00100000UL
++#define GPUCC_BASE		0x03d90000UL
++#define GPU_BASE		0x03d00000UL	/* kgsl_3d0_reg_memory; GMU regs are relative to it */
++#define ZAP_REGION		0x8b91a000UL
++#define ZAP_REGION_SIZE		0x2000u
++#define GPU_PAS_ID		13u
++
++/* GCC (gcc-sm8450.c) */
++#define GCC_APCS_CLOCK_BRANCH_ENA_VOTE	0x62000	/* bit 15 gpu_gpll0, bit 16 gpu_gpll0_div */
++#define GCC_GPU_MEMNOC_GFX_CBCR		0x81010
++#define GCC_GPU_SNOC_DVM_GFX_CBCR	0x81018
++#define GCC_DDRSS_GPU_AXI_CBCR		0x81154
++
++/* GPU_CC (gpucc-sm8450.c) */
++#define GPUCC_HLOS1_VOTE_SMMU_CBCR	0x7000
++#define GPUCC_CXO_AON_CBCR		0x9004
++#define GPUCC_CX_GDSCR			0x9108
++#define GPUCC_AHB_CBCR			0x911c
++#define GPUCC_CX_GMU_CBCR		0x913c
++#define GPUCC_CXO_CBCR			0x9144
++#define GPUCC_HUB_CX_INT_CBCR		0x9148
++#define GPUCC_GMU_CMD_RCGR		0x9318	/* CFG at +4 */
++#define GPUCC_CX_GDS_HW_CTRL		0x953c
++
++#define CBCR_ENABLE		(1u << 0)
++#define CBCR_OFF		(1u << 31)
++#define GDSC_SW_COLLAPSE	(1u << 0)
++#define GDSC_RETAIN_FF		(1u << 11)
++#define GDSC_PWR_ON		(1u << 31)
++
++/* GMU (a6xx_gmu.xml), dword offsets from GPU_BASE */
++#define GMU_CM3_ITCM_START	0x1b400
++#define GMU_CM3_DTCM_START	0x1c400
++#define GMU_CM3_SYSRESET	0x1f800
++#define GMU_CM3_FW_INIT_RESULT	0x1f81c
++#define GMU_CORE_FW_VERSION	0x1f81f
++#define GMU_HFI_CTRL_STATUS	0x1f980
++#define GMU_GENERAL_0		0x1f9c5
++
++static vm_offset_t gcc, gpucc, gpu;
++
++static inline uint32_t rd(vm_offset_t b, uint32_t o) { return *(volatile uint32_t *)(b + o); }
++static inline void wr(vm_offset_t b, uint32_t o, uint32_t v) { *(volatile uint32_t *)(b + o) = v; __builtin_arm_dsb(0xf); }
++static inline uint32_t gmu_rd(uint32_t dw) { return rd(gpu, dw << 2); }
++
++static int
++poll(vm_offset_t b, uint32_t o, uint32_t mask, uint32_t want, uint32_t us)
++{
++	for (uint32_t t = 0; t < us; t += 10) {
++		if ((rd(b, o) & mask) == want) {
++			return 0;
++		}
++		delay(10);
++	}
++	return -1;
++}
++
++/* Enable a branch clock; voted/hw-gated ones may report off legitimately (no_wait). */
++static int
++branch_on(vm_offset_t b, uint32_t o, const char *name, int no_wait)
++{
++	wr(b, o, rd(b, o) | CBCR_ENABLE);
++	int r = no_wait ? 0 : poll(b, o, CBCR_OFF, 0, 2000);
++	printf("MARBLE GPU: clk %-22s %08x%s\n", name, rd(b, o), r ? " STUCK OFF" : "");
++	return r;
++}
++
++/* ---- 1. zap shader through SCM PAS ---- */
++
++#define SCM_SVC_INFO		0x06
++#define SCM_INFO_IS_CALL_AVAIL	0x01
++#define SCM_SVC_PIL		0x02
++#define SCM_PIL_INIT_IMAGE	0x01
++#define SCM_PIL_MEM_SETUP	0x02
++#define SCM_PIL_AUTH_RESET	0x05
++#define SCM_PIL_SHUTDOWN	0x06
++#define SCM_EBUSY		(-12)
++
++struct scm_res {
++	int64_t a0;
++	uint64_t a1, a2, a3;
++};
++
++/*
++ * TZ returns 1 (QCOM_SCM_INTERRUPTED) when an interrupt arrives during a
++ * call (XNU runs with interrupts on; the shim did not): Linux
++ * (__scm_smc_do_quirk, ARM_SMCCC_QUIRK_QCOM_A6) re-issues the SMC with
++ * x0 = 1, the same x1-x5 and the x6 TZ returned, until it completes.
++ */
++#define SCM_INTERRUPTED		1
++
++static struct scm_res
++scm(uint32_t svc, uint32_t cmd, uint64_t arginfo, uint64_t p0, uint64_t p1, uint64_t p2)
++{
++	struct scm_res r;
++	uint64_t fn = 0x42000000u | svc << 8 | cmd, a6 = 0;
++	unsigned resumes = 0;
++
++	for (int tries = 0;; tries++) {
++		register uint64_t x0 __asm__("x0") = fn;
++		register uint64_t x1 __asm__("x1") = arginfo;
++		register uint64_t x2 __asm__("x2") = p0;
++		register uint64_t x3 __asm__("x3") = p1;
++		register uint64_t x4 __asm__("x4") = p2;
++		register uint64_t x5 __asm__("x5") = 0;
++		register uint64_t x6 __asm__("x6") = a6;
++
++		__asm__ volatile ("smc #0"
++                    : "+r"(x0), "+r"(x1), "+r"(x2), "+r"(x3), "+r"(x4), "+r"(x5), "+r"(x6)
++                    :
++                    : "x7", "x8", "x9", "x10", "x11", "x12", "x13", "x14", "x15",
++                    "x16", "x17", "memory");
++		r.a0 = (int64_t)x0;
++		r.a1 = x1;
++		r.a2 = x2;
++		r.a3 = x3;
++		if (r.a0 == SCM_INTERRUPTED && resumes < 100000) {
++			fn = SCM_INTERRUPTED;
++			a6 = x6;
++			resumes++;
++			tries = 0;
++			continue;
++		}
++		if (r.a0 != SCM_EBUSY || tries >= 20) {
++			if (resumes) {
++				printf("MARBLE GPU: scm %x/%x resumed %u times\n", svc, cmd, resumes);
++			}
++			return r;
++		}
++		fn = 0x42000000u | svc << 8 | cmd;
++		a6 = 0;
++		delay(30 * 1000);
++	}
++}
++
++static uint32_t
++le32(const uint8_t *p)
++{
++	return p[0] | p[1] << 8 | p[2] << 16 | (uint32_t)p[3] << 24;
++}
++
++
++static int
++zap_load(const uint8_t *b, uint32_t len)
++{
++	if (len < 64 || memcmp(b, "MARBLZAP", 8) != 0 || le32(b + 8) != 1) {
++		printf("MARBLE GPU: zap: bad blob\n");
++		return -1;
++	}
++	uint32_t pas = le32(b + 12), region_size = le32(b + 24), mem_size = le32(b + 28);
++	uint64_t region = le32(b + 16) | (uint64_t)le32(b + 20) << 32;
++	uint32_t meta_off = le32(b + 32), meta_len = le32(b + 36), nseg = le32(b + 40);
++
++	if (pas != GPU_PAS_ID || region != ZAP_REGION || region_size != ZAP_REGION_SIZE ||
++	    mem_size == 0 || mem_size > region_size || meta_len == 0 || meta_len > 0x1000 ||
++	    meta_off + meta_len > len || nseg == 0 || nseg > 8) {
++		printf("MARBLE GPU: zap: blob does not match the ukee zap region\n");
++		return -1;
++	}
++	for (uint32_t i = 0; i < nseg; i++) {
++		const uint8_t *s = b + 64 + 16 * i;
++		if (le32(s + 4) > le32(s + 8) || le32(s) + le32(s + 8) > mem_size || le32(s + 12) + le32(s + 4) > len) {
++			printf("MARBLE GPU: zap: segment %u out of range\n", i);
++			return -1;
++		}
++	}
++
++	/*
++	 * TZ takes the metadata only below 4 GiB: from XNU's memory (0x840000000
++	 * up) PAS_INIT_IMAGE failed with 0xffcffff6 (gpu-1), from the shim's
++	 * (0xa812d000) it passed. The zap image needs only the region's first
++	 * mem_size bytes, so the metadata goes in its last page (Device memory).
++	 */
++	if (mem_size + 0x1000 > region_size || meta_len > 0x1000) {
++		printf("MARBLE GPU: zap: no room for the metadata in the region\n");
++		return -1;
++	}
++	vm_offset_t m = ml_io_map(region, region_size);
++	uint64_t meta_pa = region + region_size - 0x1000;
++	volatile uint8_t *mp = (volatile uint8_t *)(m + region_size - 0x1000);
++	for (uint32_t k = 0; k < 0x1000; k++) {
++		mp[k] = k < meta_len ? b[meta_off + k] : 0;
++	}
++	__builtin_arm_dsb(0xf);
++
++	struct scm_res r = scm(SCM_SVC_PIL, SCM_PIL_INIT_IMAGE, 2 | 2 << 6, pas, meta_pa, 0);
++	printf("MARBLE GPU: zap: PAS_INIT_IMAGE(meta %llx) -> %llx/%llx\n", meta_pa, (uint64_t)r.a0, r.a1);
++	if (r.a0 || r.a1) {
++		return -1;
++	}
++	r = scm(SCM_SVC_PIL, SCM_PIL_MEM_SETUP, 3, pas, region, mem_size);
++	printf("MARBLE GPU: zap: PAS_MEM_SETUP(%llx+%x) -> %llx/%llx\n", region, mem_size, (uint64_t)r.a0, r.a1);
++	if (r.a0 || r.a1) {
++		goto shutdown;
++	}
++	for (uint32_t i = 0; i < nseg; i++) {
++		const uint8_t *s = b + 64 + 16 * i;
++		uint32_t dst = le32(s), fs = le32(s + 4), ms = le32(s + 8), off = le32(s + 12);
++		volatile uint8_t *d = (volatile uint8_t *)(m + dst);
++		for (uint32_t k = 0; k < ms; k++) {
++			d[k] = k < fs ? b[off + k] : 0;
++		}
++	}
++	__builtin_arm_dsb(0xf);
++	r = scm(SCM_SVC_PIL, SCM_PIL_AUTH_RESET, 1, pas, 0, 0);
++	printf("MARBLE GPU: zap: PAS_AUTH_AND_RESET -> %llx/%llx\n", (uint64_t)r.a0, r.a1);
++	if (!r.a0 && !r.a1) {
++		return 0;
++	}
++shutdown:
++	r = scm(SCM_SVC_PIL, SCM_PIL_SHUTDOWN, 1, pas, 0, 0);
++	printf("MARBLE GPU: zap: PAS_SHUTDOWN -> %llx/%llx\n", (uint64_t)r.a0, r.a1);
++	return -1;
++}
++
++/* ---- 2. clocks and the CX power domain ---- */
++
++static int
++cx_power_on(void)
++{
++	/* GPLL0 branches to GPU_CC (parents of the GMU and hub clock sources) */
++	wr(gcc, GCC_APCS_CLOCK_BRANCH_ENA_VOTE, rd(gcc, GCC_APCS_CLOCK_BRANCH_ENA_VOTE) | (1u << 15) | (1u << 16));
++	printf("MARBLE GPU: gcc gpll0 vote %08x\n", rd(gcc, GCC_APCS_CLOCK_BRANCH_ENA_VOTE));
++	branch_on(gcc, GCC_GPU_MEMNOC_GFX_CBCR, "gcc_gpu_memnoc_gfx", 1);
++	branch_on(gcc, GCC_GPU_SNOC_DVM_GFX_CBCR, "gcc_gpu_snoc_dvm_gfx", 1);
++	branch_on(gcc, GCC_DDRSS_GPU_AXI_CBCR, "gcc_ddrss_gpu_axi", 1);
++
++	/* GPU_CX_GDSC: VOTABLE | RETAIN_FF_ENABLE, status in gds_hw_ctrl */
++	uint32_t g = rd(gpucc, GPUCC_CX_GDSCR);
++	printf("MARBLE GPU: cx gdscr %08x hw_ctrl %08x (before)\n", g, rd(gpucc, GPUCC_CX_GDS_HW_CTRL));
++	g &= ~(0xfu << 20 | 0xfu << 16 | 0xfu << 12);
++	g |= 0x2u << 20 | 0x8u << 16 | 0x2u << 12;	/* EN_REST / EN_FEW / CLK_DIS wait (gdsc_init) */
++	wr(gpucc, GPUCC_CX_GDSCR, g & ~GDSC_SW_COLLAPSE);
++	delay(1);
++	int r = poll(gpucc, GPUCC_CX_GDS_HW_CTRL, GDSC_PWR_ON, GDSC_PWR_ON, 2000);
++	delay(1);
++	wr(gpucc, GPUCC_CX_GDSCR, rd(gpucc, GPUCC_CX_GDSCR) | GDSC_RETAIN_FF);
++	printf("MARBLE GPU: cx gdscr %08x hw_ctrl %08x%s\n", rd(gpucc, GPUCC_CX_GDSCR),
++	    rd(gpucc, GPUCC_CX_GDS_HW_CTRL), r ? " NOT ON" : " on");
++	if (r) {
++		return -1;
++	}
++
++	/* gmu_clk_src: 200 MHz = GPLL0_OUT_MAIN_DIV (src 6) / 1.5 (hid 2) */
++	uint32_t cmd = rd(gpucc, GPUCC_GMU_CMD_RCGR), cfg = rd(gpucc, GPUCC_GMU_CMD_RCGR + 4);
++	printf("MARBLE GPU: gmu rcg cmd %08x cfg %08x (before)\n", cmd, cfg);
++	wr(gpucc, GPUCC_GMU_CMD_RCGR + 4, (cfg & ~0x71fu) | 6u << 8 | 2u);
++	wr(gpucc, GPUCC_GMU_CMD_RCGR, rd(gpucc, GPUCC_GMU_CMD_RCGR) | 1u);	/* UPDATE */
++	r = poll(gpucc, GPUCC_GMU_CMD_RCGR, 1u, 0, 2000);
++	printf("MARBLE GPU: gmu rcg cmd %08x cfg %08x%s\n", rd(gpucc, GPUCC_GMU_CMD_RCGR),
++	    rd(gpucc, GPUCC_GMU_CMD_RCGR + 4), r ? " UPDATE STUCK" : "");
++
++	int bad = 0;
++	bad |= branch_on(gpucc, GPUCC_CXO_AON_CBCR, "gpu_cc_cxo_aon", 0);
++	bad |= branch_on(gpucc, GPUCC_AHB_CBCR, "gpu_cc_ahb", 0);
++	bad |= branch_on(gpucc, GPUCC_CXO_CBCR, "gpu_cc_cxo", 0);
++	bad |= branch_on(gpucc, GPUCC_CX_GMU_CBCR, "gpu_cc_cx_gmu", 0);
++	bad |= branch_on(gpucc, GPUCC_HUB_CX_INT_CBCR, "gpu_cc_hub_cx_int", 0);
++	branch_on(gpucc, GPUCC_HLOS1_VOTE_SMMU_CBCR, "gpu_cc_hlos1_vote_smmu", 1);
++	return bad;
++}
++
++/* ---- 3. GMU: register sanity and firmware layout ---- */
++
++static void
++gmu_fw_layout(const uint8_t *fw, uint32_t len)
++{
++	uint32_t n = 0, itcm = 0, dtcm = 0, other = 0;
++
++	/* struct block_header { u32 addr, size, type, value; u32 data[]; } (a6xx_gmu.h) */
++	for (uint32_t o = 0; o + 16 <= len; n++) {
++		uint32_t addr = le32(fw + o), size = le32(fw + o + 4);
++		uint32_t type = le32(fw + o + 8), value = le32(fw + o + 12);
++		const char *where = "gmu memory";
++		if (size == 0) {
++			where = "(header)";
++		} else if (addr < 0x4000) {
++			where = "ITCM";
++			itcm += size;
++		} else if (addr >= 0x10004000 && addr < 0x10008000) {
++			where = "DTCM";
++			dtcm += size;
++		} else {
++			other += size;
++		}
++		if (n < 24) {
++			printf("MARBLE GPU: gmu fw blk %2u addr %08x size %6u type %u value %08x -> %s\n",
++			    n, addr, size, type, value, where);
++		}
++		o += 16 + size;
++	}
++	printf("MARBLE GPU: gmu fw %u blocks: ITCM %u B, DTCM %u B, GMU memory %u B\n", n, itcm, dtcm, other);
++}
++
++void
++marble_gpu_probe(void)
++{
++	uint32_t on = 0;
++	if (!PE_parse_boot_argn("marblegpu", &on, sizeof(on)) || !on) {
++		return;
++	}
++	DTEntry e;
++	void const *zap = NULL, *gmufw = NULL, *sqe = NULL;
++	unsigned int zap_len = 0, gmu_len = 0, sqe_len = 0;
++	if (SecureDTLookupEntry(NULL, "/arm-io/marble-gpu", &e) != kSuccess ||
++	    SecureDTGetProperty(e, "zap", &zap, &zap_len) != kSuccess ||
++	    SecureDTGetProperty(e, "gmu", &gmufw, &gmu_len) != kSuccess ||
++	    SecureDTGetProperty(e, "sqe", &sqe, &sqe_len) != kSuccess) {
++		printf("MARBLE GPU: no /arm-io/marble-gpu firmware in the ADT (mkadt_marble.py --gpu-fw)\n");
++		return;
++	}
++	printf("MARBLE GPU: firmware zap %u B, gmu %u B, sqe %u B\n", zap_len, gmu_len, sqe_len);
++
++	int z = zap_load(zap, zap_len);
++	printf("MARBLE GPU: zap %s\n", z ? "FAILED" : "accepted by TrustZone");
++
++	gcc = ml_io_map(GCC_BASE, 0x90000);
++	gpucc = ml_io_map(GPUCC_BASE, 0xa000);
++	if (cx_power_on()) {
++		printf("MARBLE GPU: CX domain not up, not touching the GMU\n");
++		return;
++	}
++	gpu = ml_io_map(GPU_BASE, 0x9f000);	/* GPU + GMU (to 0x3d9f000) */
++	printf("MARBLE GPU: gmu sysreset %08x fw_init %08x fw_ver %08x hfi_status %08x general0 %08x\n",
++	    gmu_rd(GMU_CM3_SYSRESET), gmu_rd(GMU_CM3_FW_INIT_RESULT), gmu_rd(GMU_CORE_FW_VERSION),
++	    gmu_rd(GMU_HFI_CTRL_STATUS), gmu_rd(GMU_GENERAL_0));
++	printf("MARBLE GPU: gmu itcm[0] %08x dtcm[0] %08x\n", gmu_rd(GMU_CM3_ITCM_START), gmu_rd(GMU_CM3_DTCM_START));
++	gmu_fw_layout(gmufw, gmu_len);
++	printf("MARBLE GPU: step 1 done\n");
++}
++#endif

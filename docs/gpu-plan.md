@@ -112,3 +112,16 @@ G0 ─┬─ G1 (커널 Adreno) ── G2 (user client + Mesa) ──┐
 - 의미: Gunyah 아래 EL1의 우리 코드에서 TZ가 Xiaomi 서명 zap을 받아들임 → GPU가 보안 모드를 벗어날 길이 열림. 실제 효과(CP_SET_SECURE_MODE 후 CP가 비보안 명령을 실행)는 G1-4에서 확인
 - 다음: G1-1/2 GPU 전원(GDSC cx/gx, gpucc 클럭, RPMh GFX/MX 투표) + GMU 펌웨어 부팅. XNU 안에서 할지, shim에서 먼저 할지 결정 필요 (shim이 빠른 실험에 유리)
 
+### 2026-11-22 — G1 1단계 (XNU 1011): zap + CX 전원 + GMU 레지스터 ✅ (`build-local/logs/gpu-1..3.log`)
+
+- `xnu/marble-patches/1011-marble-gpu-bringup.patch`: `bsd/dev/marble_gpu.c`, IOFindBSDRoot에서 USB 로그 직후 실행 (boot-arg `marblegpu=1`). 펌웨어는 ADT `/arm-io/marble-gpu` (`zap`/`sqe`/`gmu`, `tools/mkadt_marble.py --gpu-fw`). 이미지: `make -C shim xnu-gpu XNU_KERNEL=…` (로컬 전용, 펌웨어 포함)
+- **zap (XNU 안에서) 통과**, 두 가지 수정 필요했음:
+  1. metadata가 XNU 메모리(0x841fb4000, 4 GiB 위)에 있으면 `PAS_INIT_IMAGE` = 0xffcffff6 → zap 영역의 남는 두 번째 페이지(0x8b91b000)에 넣음 (zap은 0x1000만 씀)
+  2. 인터럽트가 켜진 XNU에서는 TZ가 `a0 = 1` (QCOM_SCM_INTERRUPTED) 반환 → Linux처럼 `x0 = 1` + 돌려받은 `x6`로 재호출 (2회 재개 후 완료)
+- **CX 전원 영역 켜짐**: `GPU_CC_CX_GDSCR` 0x0022f001 → 0xf8282800, `GDS_HW_CTRL` bit31 on. GCC gpll0 투표·memnoc/snoc_dvm/axi, GPU_CC cxo/cx_gmu(200 MHz = GPLL0 div /1.5, RCG cfg 0x602)/hub_cx_int/smmu 투표 켜짐. ahb/cxo_aon CBCR는 0으로 읽힘 (하드웨어 제어로 보임, OFF 비트 0)
+- **GMU 레지스터 읽힘 (버스 멈춤 없음)**: `CM3_SYSRESET` = 1 (리셋 유지 상태, 정상), FW_INIT/버전/HFI = 0, ITCM/DTCM 읽기 가능
+- **GMU 펌웨어 구조** (`gmu_gen70000.bin`, 15 블록): 헤더 블록 11개 + 데이터: ITCM 476 B (addr 0), DTCM 40+24 B (0x10007f98/0x10007fdc), **GMU VA 0x4000에 56,492 B** (icache, ITCM 16 KiB 밖) + type 7 예약 2개 (0x60000000, 0x60001000, 각 4 KiB)
+  - → GMU 부팅에는 **GMU용 SMMU 컨텍스트**(adreno_smmu `0x3da0000`, GMU 스트림)와 GMU VA 0x4000/0x60000000 매핑이 필요 (Linux `a6xx_gmu_memory_probe`: icache 0x4000 크기 256K-16K 등)
+- 부팅은 그대로 msh까지 진행
+- 다음 (G1 2단계): GMU SMMU 컨텍스트 + GMU 메모리 → 펌웨어 로드 → CM3 리셋 해제 → `FW_INIT_RESULT` 확인 → HFI. 참고: ios-sweet에 `bsd/dev/sweet_rpmh.c`가 있음 (GX 투표 때 참고)
+

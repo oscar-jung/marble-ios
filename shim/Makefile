@@ -175,6 +175,14 @@ out/sweet-init: $(SWEET_TOOLS)/sweet-init.S $(SWEET_TOOLS)/mkinit.py
 UFSROOT ?= cust
 xnu-ufs:
 	$(MAKE) xnu ADT_FLAGS=--ufs XNU_CMDLINE="$(XNU_CMDLINE) rd=ufsroot0 ufsroot=$(UFSROOT)"
+.PHONY: xnu-gpu
+# G1: iOS root on the ios partition with msh as PID 1, plus the Adreno bring-up
+# (xnu/marble-patches/1011, marblegpu=1) and its firmware in the ADT
+# (build-local/fw/gpu, from the phone's vendor image; never commit the image).
+GPU_FW ?= ../build-local/fw/gpu
+xnu-gpu:
+	$(MAKE) xnu ADT_FLAGS="--ufs --gpu-fw $(GPU_FW)" \
+		XNU_CMDLINE="$(XNU_CMDLINE) ufsrw=1 rootrw=1 launchdsuffix=msh marblegpu=1 rd=ufsroot0 ufsroot=ios"
 .PHONY: xnu-init
 # M5b-3a: XNU + mockfs RAM disk root running sweet-init as PID 1.
 xnu-init: out/sweet-init
