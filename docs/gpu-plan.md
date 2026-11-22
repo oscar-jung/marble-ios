@@ -209,3 +209,16 @@ G0 ─┬─ G1 (커널 Adreno) ── G2 (user client + Mesa) ──┐
 - **`default.pipelinelib`은 디렉터리**: `functions` (헤더 `LPPM`, 셰이더 IR, `air.` 인트린식 878개), `pipelines.desc` (파이프라인 1,079개: 이름 → `com.apple.coreanimation.vert.*`/`frag.*` 함수 + 형식), GPU 세대별 AGX 바이너리 `pipelines.g4p … g15p` (A11 = `g10p`). → **G4 범위가 정해짐**: `pipelines.desc` + `functions`(AIR)로 CA 파이프라인을 Adreno용으로 미리 컴파일해 우리 장치가 이름으로 내주면 됨 (런타임 컴파일 불필요)
 - 아직 안 된 것: `MTLRenderCommandEncoder`/`MTLBlitCommandEncoder` 등은 이 프로세스에 프로토콜이 등록돼 있지 않아 nil 반환 → 인코더 단계의 API(draw/blit 호출)는 다음 프로브에서. SpringBoard도 이 모드에서 abort (원인 미확인)
 
+### 2026-11-22 — G3 프로브 3단계: 인코더 단계 측정 ✅ (`build-local/logs/metal-10..11.log`)
+
+- 인코더 프로토콜(`MTLRenderCommandEncoder`, `MTLBlitCommandEncoder`, …)은 그것을 채택한 이미지(AGX 드라이버, SceneKit 등)에만 정의돼 있어 backboardd에선 `objc_getProtocol`이 nil. RenderBox를 dlopen해도 정의 안 됨 → 빈 프로토콜을 런타임에 등록해 체인을 이어감 (타입 없는 스텁, 이름만 기록)
+- metal-10: `MTLBuffer -contents`가 NULL → CA가 거기 써서 크래시 → 버퍼에 실제 메모리 (`newBufferWithLength:`/`WithBytes:`/`WithBytesNoCopy:`, `contents`/`length`/`gpuAddress`)
+- metal-11: **backboardd가 프로브 장치로 처음부터 끝까지 안정적으로 돎** (PID 하나)
+- 첫 합성 사이클에서 CA가 하는 일 (metal-10, 사이클당 횟수):
+  - 렌더 패스 7개 (`renderCommandEncoderWithDescriptor:`), 대부분 내용 없이 `endEncoding` (프로브라 그릴 레이어 없음); 하나는 `setLabel:`, `setViewport:`, `setScissorRect:`, `setRenderPipelineState:` 후 종료
+  - 블릿 2개: `copyFromTexture:…toTexture:…` 8회, `generateMipmapsForTexture:` 1회
+  - 그 밖: `replaceRegion:` 3회, `newRenderPipelineStateWithDescriptor:error:` (런타임 디스크립터 파이프라인도 1개), `newDepthStencilStateWithDescriptor:`, `commandBuffer enqueue` + `addCompletedHandler:`
+  - draw 호출 자체는 아직 안 나옴 (그릴 레이어가 없음 → SpringBoard가 떠야 나옴)
+- **SpringBoard**: backboardd가 막히지 않으니 더 진행했다가 UIKit에서 abort: `Failed to load bounding path bitmap data from the asset manager for asset name: BoundingPathBitmap-1125x2436-375x812-3.00x` (`_UIScreenComplexBoundingPathUtilities`), 직전에 `AGXAccelerator` 서비스를 찾음 (→ 없음). Metal과 별개의 SpringBoard 기동 과제 (에셋 카탈로그의 장치 특성 선택)
+- 정리: CA가 Metal 장치에 요구하는 것 = 기능/한계값 질의, 큐/커맨드 버퍼/완료 핸들러, 텍스처 (IOSurface 기반 포함) + `replaceRegion`, 버퍼 (CPU 접근), 이름 기반 파이프라인 21개 + 디스크립터 파이프라인, depth-stencil 상태, 렌더 인코더 (viewport/scissor/pipeline/…/draw), 블릿 (텍스처 복사, 밉맵)
+

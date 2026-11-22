@@ -28,6 +28,7 @@
 #include <string.h>
 #include <stdlib.h>
 #include <mach/mach.h>
+#include <dlfcn.h>
 
 extern const char *_protocol_getMethodTypeEncoding(Protocol *proto, SEL sel, BOOL isRequiredMethod,
     BOOL isInstanceMethod);
@@ -115,7 +116,14 @@ object_protocol(const char *t, char *clsname, size_t n)
 		}
 		Protocol *pr = objc_getProtocol(pn);
 		if (!pr) {
-			lg("protocol %s not registered: returning nil", pn);
+			/* no loaded image defines it: an empty protocol, so the chain goes on (untyped stubs) */
+			pr = objc_allocateProtocol(pn);
+			if (pr) {
+				objc_registerProtocol(pr);
+			} else {
+				pr = objc_getProtocol(pn);
+			}
+			lg("protocol %s not defined by any loaded image: empty stand-in %s", pn, pr ? "registered" : "FAILED");
 		}
 		return pr;
 	}
@@ -375,6 +383,65 @@ probe_new(const char *proto)
 }
 @end
 
+
+/* Buffers with real memory: CA writes through -contents (metal-10 crashed on the NULL stub) */
+@interface MarbleBuffer : MarbleProbe {
+@public
+	void *_ptr;
+	unsigned long _len;
+	BOOL _own;
+}
+@end
+
+@implementation MarbleBuffer
++ (void)initialize
+{
+	Protocol *p = objc_getProtocol("MTLBuffer");
+	if (p) {
+		class_addProtocol(self, p);
+	}
+}
+- (void *)contents
+{
+	return _ptr;
+}
+- (unsigned long)length
+{
+	return _len;
+}
+- (unsigned long long)gpuAddress
+{
+	return (unsigned long long)(uintptr_t)_ptr;
+}
+- (void)didModifyRange:(NSRange)r
+{
+}
+- (void)dealloc
+{
+	if (_own) {
+		free(_ptr);
+	}
+	[super dealloc];
+}
+@end
+
+static id
+new_buffer(void *bytes, unsigned long len, BOOL copy)
+{
+	MarbleBuffer *b = [[MarbleBuffer alloc] init];
+	b->_len = len;
+	if (copy || !bytes) {
+		b->_ptr = calloc(1, len ? len : 1);
+		b->_own = YES;
+		if (bytes) {
+			memcpy(b->_ptr, bytes, len);
+		}
+	} else {
+		b->_ptr = bytes;
+	}
+	return b;
+}
+
 /* ---- the device ---- */
 
 /* Metal's plugin class must be a _MTLDevice subclass (getMetalPluginClassForService). */
@@ -403,6 +470,17 @@ probe_new(const char *proto)
 	}
 	free(all);
 	lg("bundle loaded (MarbleMetalDevice), protocols added:%s", names);
+
+	/*
+	 * Encoder protocols (MTLRenderCommandEncoder, MTLBlitCommandEncoder ...)
+	 * are defined only by images that adopt them (AGX driver, RenderBox,
+	 * SceneKit); none is loaded in backboardd (metal-9). RenderBox defines
+	 * them and has no hardware side effects: load it for the type info.
+	 */
+	void *rb = dlopen("/System/Library/PrivateFrameworks/RenderBox.framework/RenderBox", RTLD_LAZY);
+	lg("RenderBox %s; MTLRenderCommandEncoder %s, MTLBlitCommandEncoder %s", rb ? "loaded" : dlerror(),
+	    objc_getProtocol("MTLRenderCommandEncoder") ? "defined" : "missing",
+	    objc_getProtocol("MTLBlitCommandEncoder") ? "defined" : "missing");
 
 	/*
 	 * _MTLDevice implements many MTLDevice methods itself (abstract: nil or
@@ -497,6 +575,25 @@ probe_new(const char *proto)
 {
 	lg("MarbleMetalDevice -newTextureWithDescriptor: %s", [[d description] UTF8String]);
 	return probe_new("MTLTexture");
+}
+
+- (id)newBufferWithLength:(unsigned long)len options:(unsigned long)opt
+{
+	lg("MarbleMetalDevice -newBufferWithLength:%lu options:%lx", len, opt);
+	return new_buffer(NULL, len, YES);
+}
+
+- (id)newBufferWithBytes:(const void *)bytes length:(unsigned long)len options:(unsigned long)opt
+{
+	lg("MarbleMetalDevice -newBufferWithBytes:length:%lu options:%lx", len, opt);
+	return new_buffer((void *)bytes, len, YES);
+}
+
+- (id)newBufferWithBytesNoCopy:(void *)bytes length:(unsigned long)len options:(unsigned long)opt
+    deallocator:(void (^)(void *, unsigned long))d
+{
+	lg("MarbleMetalDevice -newBufferWithBytesNoCopy:%p length:%lu options:%lx", bytes, len, opt);
+	return new_buffer(bytes, len, NO);
 }
 
 - (NSString *)name
