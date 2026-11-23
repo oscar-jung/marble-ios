@@ -513,7 +513,7 @@ R3(실제 MTLDevice)를 네 단계로 나눔:
   - backboardd 크래시 없음. 그리기 245번, 건너뜀 34번(전부 파이프라인 없음)
   - 화면 왼쪽의 `exec …` 글자는 커널 콘솔이 프레임버퍼에 찍은 것(GPU 문제 아님)
   - 손전등 버튼이 안 보임. 빠진 파이프라인(`TcmaLln`, `Tc4p`, `TcimBdso`, `Tmap`) 중 하나로 추정, 확인 안 함
-- **남은 것**: barrier만으로 GMEM framebuffer fetch가 고쳐지는지 시험(sysmem 우회를 걷어낼 수 있는지), constexpr 샘플러 해석
+- **남은 것**: constexpr 샘플러 해석. GMEM framebuffer fetch: barrier만으로는 안 고쳐짐(R3c-6 뒤 시험, `build-local/logs/gpugmem-1.log`: Tlub draw 뒤 복사본 다시 생김) → sysmem 우회 유지, 근본 원인은 아직 모름
 
 ### 2026-11-23 — G5 R3c-6: CA 우버 셰이더 변형 = 함수 상수 특수화 ✅ (`build-local/logs/gpuuber-3.log`)
 - 빠진 파이프라인 6개(`PBGRA{,Bsov,Bdot}_TcmaLlnXhf`, `PBGRA_Tc4pXhf_Isrc`, `PBGRA_TcimBdsoXhf_Icir`, `PBGRA_TmapXhf_Idst_Isr1Clm`)는 pipelinelib에 미리 컴파일된 변형이 없음
