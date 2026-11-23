@@ -33,11 +33,13 @@ struct mg_shader_obj {
    void *cso;
    unsigned ninputs;
    unsigned attr[MG_MAX_ATTRIBS];
+   int fbfetch; /* fragment shader reads the render target */
 };
 
 struct mg_pipeline {
    void *vs, *fs, *blend, *ve;
    unsigned nvb; /* vertex buffer slots used: Metal buffer index = slot */
+   int fbfetch;
 };
 
 /* ---- Metal numbers -> gallium ---- */
@@ -130,6 +132,7 @@ mg_pipeline_new(void *vs, void *fs, const struct mg_pipeline_desc *d)
    struct mg_pipeline *p = calloc(1, sizeof(*p));
    p->vs = v->cso;
    p->fs = f->cso;
+   p->fbfetch = f->fbfetch;
 
    struct pipe_blend_state b = { .independent_blend_enable = 1 };
    for (unsigned i = 0; i < MG_MAX_RT; i++) {
@@ -424,6 +427,11 @@ mg_draw(const struct mg_state *s, unsigned prim, unsigned start, unsigned count,
          info.index.user = (const uint8_t *)index_ptr + index_offset;
       }
    }
+   /* framebuffer fetch reads the target through the texture cache: what
+    * earlier draws left in the colour cache (CCU) is not there yet, so the
+    * first triangle read stale memory (R3c-5) */
+   if (p->fbfetch)
+      mg_pipe->texture_barrier(mg_pipe, PIPE_TEXTURE_BARRIER_FRAMEBUFFER);
    mg_pipe->draw_vbo(mg_pipe, &info, 0, NULL, &d, 1);
    for (unsigned i = 0; i < p->nvb; i++)
       pipe_resource_reference(&tmp[i], NULL);

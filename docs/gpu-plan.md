@@ -489,4 +489,28 @@ R3(실제 MTLDevice)를 네 단계로 나눔:
   - 고침: 그 주소가 든 페이지부터 import하고 winsys handle `offset`을 씀. freedreno a6xx는 offset을 레이아웃에 반영함
 - 두 번째 사진: 시계 "4:02" 글자 모양이 나옴
   - 남은 깨짐: 시계가 여러 곳에 선명하게 복사됨, 글자 윗부분이 줄무늬
-  - 배경 블러(`Tds4`/`Tds8`/`Tn*`)의 오프셋/가중치 문제로 추정. 확인 안 함
+  - 배경 블러(`Tds4`/`Tds8`/`Tn*`)의 오프셋/가중치 문제로 추정했으나 틀림 → R3c-5
+
+### 2026-11-23 — G5 R3c-5: 렌더 타깃 덤프, framebuffer fetch 두 버그 ✅ (`build-local/logs/gpudump-barrier.log`)
+- **덤프 도구**: 번들을 `make -C userland/marblemetal EXTRA_CFLAGS=-DMARBLE_DUMP=N`으로 빌드
+  - 모든 패스에 `PASS`/`PASSD` 줄, 패스 N부터 N+40까지 draw마다 `DRAW`/`DRAWV`/`DRAWT` 줄(파이프라인, 뷰포트, 시저, FS 텍스처)
+  - 패스 N부터 렌더 타깃과 FS 입력 텍스처를 RGBA8로 점 샘플링(긴 변 ≤ 192) → zlib + base64, 최대 64장
+  - `tools/mmtldump.py LOG OUTDIR` → PNG + `passes.txt`
+  - USB 로그는 stderr를 약 256바이트 조각으로 보내고 조각 사이 바이트를 잃음 → 한 줄 180자 + CRC
+  - 덤프 중 화면 갱신이 늦어져 backboardd가 워치독 SIGKILL을 한 번 받음(진단 빌드만)
+  - 그 밖의 진단 빌드 플래그: `MARBLE_SKIP_BLUR`(블러 draw 생략), `MARBLE_SYSMEM`(`FD_MESA_DEBUG=sysmem`)
+- **버그 1: 시계가 여러 곳에 복사됨**
+  - 블러를 끄면 시계가 통째로 사라짐: iOS 16 잠금화면 시계는 블러 배경을 글자 마스크로 찍는 vibrancy 재질
+  - 덤프: 시계 레이어(765x415)는 정상. 복사본은 `Pw30rXm_TlubA2Xhf_Isrc` draw 직후 생김(약 455px 간격)
+  - 이 셰이더는 framebuffer fetch(`[[color(0)]]`)를 씀. GMEM 타일 모드에서 엉뚱한 bin을 읽음. `FD_MESA_DEBUG=sysmem`이면 정상
+  - 우회: `mesa-ios.patch`에 `fd_batch::fbfetch` 추가. 화면을 읽는 draw가 있는 배치는 sysmem으로 그림. GMEM 쪽 근본 원인은 아직 모름
+- **버그 2: 시계 레이어가 대각선으로 잘림**(사진: "Wedn…", "4:3…"에서 오른쪽 위 삼각형이 없음)
+  - 덤프로 거슬러 올라감: 축소 패스(101x67)의 `Tc3bA2Xhf_Idst`(framebuffer fetch, 시저 2,2) 결과부터 왼쪽 아래 삼각형만 있음
+  - 정점/인덱스(CPU 값, 새 버퍼로 복사해도 같음), 정점 속성 매핑, ir3 preamble(`IR3_SHADER_DEBUG=nopreamble`)은 원인 아님
+  - 원인: 앞 draw의 결과가 색 캐시(CCU)에 남아 있어, 쿼드의 첫 삼각형이 framebuffer fetch로 옛 메모리를 읽음
+  - 고침: `mg_draw`가 framebuffer fetch 셰이더(`mg_shader_obj.fbfetch`) 앞에서 `texture_barrier(PIPE_TEXTURE_BARRIER_FRAMEBUFFER)`
+- **결과**: 잠금화면 정상. 날짜("Wednesday, December 31"), 시계, 배터리, 카메라 버튼, 홈 막대
+  - backboardd 크래시 없음. 그리기 245번, 건너뜀 34번(전부 파이프라인 없음)
+  - 화면 왼쪽의 `exec …` 글자는 커널 콘솔이 프레임버퍼에 찍은 것(GPU 문제 아님)
+  - 손전등 버튼이 안 보임. 빠진 파이프라인(`TcmaLln`, `Tc4p`, `TcimBdso`, `Tmap`) 중 하나로 추정, 확인 안 함
+- **남은 것**: 빠진 파이프라인 4개, barrier만으로 GMEM framebuffer fetch가 고쳐지는지 시험(sysmem 우회를 걷어낼 수 있는지), constexpr 샘플러 해석

@@ -32,6 +32,8 @@ void *mg_texture_import(void *ptr, size_t size, unsigned mtl_format, unsigned w,
 int mg_texture_upload(void *tex, unsigned level, unsigned slice, unsigned x, unsigned y, unsigned z, unsigned w,
                       unsigned h, unsigned d, const void *bytes, unsigned stride, unsigned layer_stride);
 void mg_resource_free(void *res);
+int mg_texture_dump(void *tex, unsigned level, unsigned slice, unsigned maxdim, uint8_t *out, unsigned *ow,
+                    unsigned *oh, const char **fmt); /* debug: RGBA8 point samples */
 void *mg_view(void *res);       /* sampler view of the whole resource */
 void mg_view_free(void *view);
 void *mg_sampler_new(unsigned min, unsigned mag, unsigned mip, unsigned s, unsigned t, unsigned r, float lod_min,

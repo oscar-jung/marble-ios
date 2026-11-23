@@ -748,6 +748,15 @@ new_function(NSString *name, NSString *specialized)
 }
 @end
 
+#ifdef MARBLE_SYSMEM
+/* diagnostic build: freedreno renders straight to memory, no GMEM tiles */
+__attribute__((constructor)) static void
+marble_sysmem(void)
+{
+	setenv("FD_MESA_DEBUG", "sysmem", 1);
+}
+#endif
+
 /* ---- render encoders (R3c) ---- */
 
 static volatile unsigned st_draws, st_skipped, st_passes, st_no_pipeline, st_no_target;
@@ -760,6 +769,13 @@ static volatile unsigned st_draws, st_skipped, st_passes, st_no_pipeline, st_no_
 	NSMutableArray *_keep;       /* objects the recorded state points into */
 	id _cb;
 	NSString *_label;
+#ifdef MARBLE_DUMP
+	void *_fstex[4];             /* FS textures 0..3 as bound now */
+	MarbleTexture *_fsobj[MG_MAX_TEXTURES]; /* as bound now; _keep holds them */
+	void *_dtex[8];              /* FS textures the pass's draws read */
+	unsigned _ndtex, _blur;
+	NSMutableArray *_dnames;     /* pipelines the pass drew with */
+#endif
 }
 @end
 
@@ -801,6 +817,14 @@ encoder_texture(MarbleRenderEncoder *e, int st, id tex, unsigned long idx)
 		v = [(MarbleTexture *)tex galliumView];
 	}
 	e->_s->view[st][idx] = v;
+#ifdef MARBLE_DUMP
+	if (st == 1 && idx < 4) {
+		e->_fstex[idx] = [tex isKindOfClass:[MarbleTexture class]] ? ((MarbleTexture *)tex)->_res : NULL;
+	}
+	if (st == 1) {
+		e->_fsobj[idx] = [tex isKindOfClass:[MarbleTexture class]] ? tex : nil;
+	}
+#endif
 }
 
 static void
@@ -889,11 +913,138 @@ encoder_sampler(MarbleRenderEncoder *e, int st, id smp, unsigned long idx)
 - (void)popDebugGroup { }
 - (void)insertDebugSignpost:(NSString *)s { }
 
+#ifdef MARBLE_DUMP
+/* MARBLE_DUMP=k (docs/gpu-plan.md R3c-5): one line per render pass from the
+ * start; from CA pass k on, the pass's target and the textures its draws read
+ * go to the log as zlib + base64 RGBA8 (tools/mmtldump.py). The USB log
+ * relays stderr in ~256-byte pieces and can drop bytes between them: one
+ * line per piece. */
+#include <zlib.h>
+#define DUMP_MAX 192
+static unsigned dump_left = 64, dump_id, dump_npass;
+
+static int
+is_blur(NSString *n)
+{
+	return n && ([n rangeOfString:@"_Tds"].location != NSNotFound || [n rangeOfString:@"_Tn1"].location != NSNotFound ||
+	    [n rangeOfString:@"_Tn2"].location != NSNotFound || [n rangeOfString:@"_Tnb"].location != NSNotFound ||
+	    [n rangeOfString:@"_Tsb"].location != NSNotFound);
+}
+
+static void
+dump_note_draw(MarbleRenderEncoder *e)
+{
+	NSString *n = e->_pipeline->_name ? e->_pipeline->_name : e->_pipeline->_label;
+	if (!e->_dnames) {
+		e->_dnames = [[NSMutableArray alloc] init];
+	}
+	if (n && ![e->_dnames containsObject:n] && e->_dnames.count < 6) {
+		[e->_dnames addObject:n];
+	}
+	if (is_blur(e->_pipeline->_name)) {
+		e->_blur = 1;
+	}
+	for (unsigned i = 0; i < 4; i++) {
+		void *t = e->_fstex[i];
+		unsigned j = 0;
+		while (t && j < e->_ndtex && e->_dtex[j] != t) {
+			j++;
+		}
+		if (t && j == e->_ndtex && e->_ndtex < 8) {
+			e->_dtex[e->_ndtex++] = t;
+		}
+	}
+}
+
+static void
+dump_texture(unsigned pass, const char *what, void *res, unsigned level, unsigned slice)
+{
+	static uint8_t px[DUMP_MAX * DUMP_MAX * 4];
+	unsigned ow = 0, oh = 0;
+	const char *fmt = "?";
+	if (!dump_left || mg_texture_dump(res, level, slice, DUMP_MAX, px, &ow, &oh, &fmt)) {
+		return;
+	}
+	dump_left--;
+	unsigned id = dump_id++;
+	uLongf zn = compressBound(ow * oh * 4);
+	NSMutableData *z = [NSMutableData dataWithLength:zn];
+	if (compress2(z.mutableBytes, &zn, px, ow * oh * 4, 9) != Z_OK) {
+		return;
+	}
+	z.length = zn;
+	NSString *b = [z base64EncodedStringWithOptions:0];
+	unsigned chunk = 180, parts = (unsigned)((b.length + chunk - 1) / chunk);
+	lg("DUMPH %u pass=%u %s res=%p fmt=%s %ux%u lvl=%u slice=%u parts=%u", id, pass, what, res, fmt, ow, oh, level,
+	    slice, parts);
+	for (unsigned i = 0; i < parts; i++) {
+		NSRange r = NSMakeRange(i * chunk, MIN(chunk, b.length - i * chunk));
+		const char *c = [[b substringWithRange:r] UTF8String];
+		lg("DUMP %u %u %08lx %s", id, i, crc32(0, (const Bytef *)c, (uInt)strlen(c)), c);
+		usleep(3000); /* let the USB log keep up */
+	}
+}
+
+static void
+dump_pass(MarbleRenderEncoder *e)
+{
+	unsigned n = dump_npass++;
+	NSString *label = [e->_label stringByReplacingOccurrencesOfString:@"com.apple.coreanimation." withString:@""];
+	lg("PASS %u rt=%p %ux%u load=%u %s", n, e->_pass.color[0], e->_pass.width, e->_pass.height, e->_pass.load[0],
+	    label ? label.UTF8String : "-");
+	for (NSString *d in e->_dnames) {
+		lg("PASSD %u %s", n, d.UTF8String);
+	}
+	if (n < MARBLE_DUMP || !dump_left || !e->_pass.color[0] || !e->_pass.width) {
+		return;
+	}
+	for (unsigned i = 0; i < e->_ndtex; i++) {
+		dump_texture(n, "in", e->_dtex[i], 0, 0);
+	}
+	dump_texture(n, "rt", e->_pass.color[0], e->_pass.level[0], e->_pass.slice[0]);
+}
+
+/* passes MARBLE_DUMP .. +40: one line per draw; after draws of the pipelines
+ * that put copies of the clock on the screen, the target */
+static void
+dump_draw(MarbleRenderEncoder *e, int done, unsigned long prim, unsigned long start, unsigned long count,
+    unsigned long inst, unsigned long index_type, id ib, unsigned long ib_off)
+{
+	unsigned n = dump_npass;
+	if (n < MARBLE_DUMP || n > MARBLE_DUMP + 40) {
+		return;
+	}
+	char tex[200] = "";
+	size_t o = 0;
+	for (unsigned i = 0; i < MG_MAX_TEXTURES && o < sizeof(tex) - 60; i++) {
+		MarbleTexture *t = e->_fsobj[i];
+		if (t) {
+			o += (size_t)snprintf(tex + o, sizeof(tex) - o, " %u:%p:%lux%lu:%lu", i, t->_res, t->_w, t->_h, t->_format);
+		}
+	}
+	const struct mg_state *s = e->_s;
+	NSString *pn = e->_pipeline ? (e->_pipeline->_name ? e->_pipeline->_name : e->_pipeline->_label) : @"(none)";
+	lg("DRAW %u %s %s", n, done ? "ok" : "SKIP", pn.UTF8String);
+	lg("DRAWV %u p%lu %lu+%lu x%lu %s vp=%.0f,%.0f,%.0f,%.0f sc=%u,%u,%u,%u", n, prim, start, count, inst,
+	    ib ? (index_type ? "i32" : "i16") : "-", s->viewport[0], s->viewport[1], s->viewport[2], s->viewport[3],
+	    s->scissor[0], s->scissor[1], s->scissor[2], s->scissor[3]);
+	lg("DRAWT %u%s", n, tex);
+	if (done && e->_pass.width >= 1000 && e->_pipeline->_name &&
+	    ([e->_pipeline->_name isEqualToString:@"PBGRABsovXm_TimgA2Xhf_Isrc"] ||
+	     [e->_pipeline->_name hasPrefix:@"Pw30r"])) {
+		dump_texture(n, "draw", e->_pass.color[0], e->_pass.level[0], e->_pass.slice[0]);
+	}
+}
+#endif
+
 static void
 draw(MarbleRenderEncoder *e, unsigned long prim, unsigned long start, unsigned long count, unsigned long inst,
     unsigned long base_inst, long base_vertex, unsigned long index_type, id ib, unsigned long ib_off)
 {
 	if (!e->_s->pipeline || !e->_pass.width) {
+#ifdef MARBLE_DUMP
+		dump_draw(e, 0, prim, start, count, inst, index_type, ib, ib_off);
+#endif
 		__sync_fetch_and_add(&st_skipped, 1);
 		if (!e->_pipeline || !e->_s->pipeline) {
 			__sync_fetch_and_add(&st_no_pipeline, 1);
@@ -902,6 +1053,19 @@ draw(MarbleRenderEncoder *e, unsigned long prim, unsigned long start, unsigned l
 		}
 		return;
 	}
+#ifdef MARBLE_DUMP
+	dump_note_draw(e);
+#endif
+#ifdef MARBLE_SKIP_BLUR
+	/* diagnostic build: drop CA's backdrop downsample / blur passes */
+	NSString *pn = e->_pipeline->_name;
+	if (pn && ([pn rangeOfString:@"_Tds"].location != NSNotFound || [pn rangeOfString:@"_Tn1"].location != NSNotFound ||
+	    [pn rangeOfString:@"_Tn2"].location != NSNotFound || [pn rangeOfString:@"_Tnb"].location != NSNotFound ||
+	    [pn rangeOfString:@"_Tsb"].location != NSNotFound)) {
+		__sync_fetch_and_add(&st_skipped, 1);
+		return;
+	}
+#endif
 	unsigned isize = 0;
 	void *ires = NULL;
 	const void *iptr = NULL;
@@ -915,6 +1079,9 @@ draw(MarbleRenderEncoder *e, unsigned long prim, unsigned long start, unsigned l
 	if (!mg_draw(e->_s, (unsigned)prim, (unsigned)start, (unsigned)count, (unsigned)inst, (unsigned)base_inst,
 	    (int)base_vertex, isize, ires, iptr, (unsigned)ib_off)) {
 		__sync_fetch_and_add(&st_draws, 1);
+#ifdef MARBLE_DUMP
+		dump_draw(e, 1, prim, start, count, inst, index_type, ib, ib_off);
+#endif
 	} else {
 		__sync_fetch_and_add(&st_skipped, 1);
 	}
@@ -952,9 +1119,15 @@ draw(MarbleRenderEncoder *e, unsigned long prim, unsigned long start, unsigned l
 }
 - (void)endEncoding
 {
+#ifdef MARBLE_DUMP
+	dump_pass(self);
+#endif
 }
 - (void)dealloc
 {
+#ifdef MARBLE_DUMP
+	[_dnames release];
+#endif
 	free(_s);
 	[_keep release];
 	[_cb release];

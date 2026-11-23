@@ -81,3 +81,46 @@ index b04379b..966955d 100644
 +if host_machine.system() == 'darwin'
 +  subdir('marble')
 +endif
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
+index d9840c0..a8b5050 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_draw.cc
+@@ -381,6 +381,8 @@ draw_vbos(struct fd_context *ctx, const struct pipe_draw_info *info,
+       emit.gs = fd6_emit_get_prog(&emit)->gs;
+    }
+    emit.fs = fd6_emit_get_prog(&emit)->fs;
++   if (emit.fs->fs.uses_fbfetch_output)
++      ctx->batch->fbfetch = true;
+ 
+    if (emit.prog->needs_driver_params || fd6_ctx->has_dp_state) {
+       emit.draw = &draws[0];
+diff --git a/src/gallium/drivers/freedreno/freedreno_batch.h b/src/gallium/drivers/freedreno/freedreno_batch.h
+index d2caec5..ebfba6a 100644
+--- a/src/gallium/drivers/freedreno/freedreno_batch.h
++++ b/src/gallium/drivers/freedreno/freedreno_batch.h
+@@ -114,6 +114,7 @@ struct fd_batch {
+    bool needs_flush : 1;
+    bool flushed : 1;
+    bool tessellation : 1; /* tessellation used in batch */
++   bool fbfetch : 1;      /* marble: a draw reads the framebuffer */
+ 
+    /* Keep track if WAIT_FOR_IDLE is needed for registers we need
+     * to update via RMW:
+diff --git a/src/gallium/drivers/freedreno/freedreno_gmem.c b/src/gallium/drivers/freedreno/freedreno_gmem.c
+index accf366..84edd88 100644
+--- a/src/gallium/drivers/freedreno/freedreno_gmem.c
++++ b/src/gallium/drivers/freedreno/freedreno_gmem.c
+@@ -781,6 +781,13 @@ fd_gmem_render_tiles(struct fd_batch *batch)
+    if (FD_DBG(SYSMEM))
+       sysmem = true;
+ 
++   /* marble (a7xx): framebuffer fetch from GMEM reads the wrong bin's
++    * contents (CoreAnimation's Tlub pass copied the lock screen clock
++    * into every bin row); read the target in sysmem instead.
++    */
++   if (batch->fbfetch && ctx->emit_sysmem_prep)
++      sysmem = true;
++
+    /* Layered rendering always needs bypass. */
+    for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
+       struct pipe_surface *psurf = &pfb->cbufs[i];

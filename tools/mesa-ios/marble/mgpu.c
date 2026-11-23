@@ -107,6 +107,7 @@ struct mg_shader_obj {
    void *cso;
    unsigned ninputs;
    unsigned attr[32]; /* vertex shader: Metal attribute index of each input, in driver_location order */
+   int fbfetch; /* fragment shader reads the render target */
 };
 
 /* like st/mesa (and air2nir.c): driver_location = declaration order */
@@ -153,6 +154,7 @@ mg_shader(int fragment, const char *path)
       return NULL;
    struct mg_shader_obj *o = calloc(1, sizeof(*o));
    assign_io(s, o);
+   o->fbfetch = s->info.stage == MESA_SHADER_FRAGMENT && s->info.fs.uses_fbfetch_output;
    mg_screen->finalize_nir(mg_screen, s, true);
    struct pipe_shader_state ss = { .type = PIPE_SHADER_IR_NIR, .ir.nir = s };
    pthread_mutex_lock(&mg_mutex);
@@ -353,6 +355,41 @@ mg_resource_free(void *res)
    pthread_mutex_lock(&mg_mutex);
    pipe_resource_reference(&r, NULL);
    pthread_mutex_unlock(&mg_mutex);
+}
+
+/* debug readback: point-sample one level/slice down to at most maxdim on the
+ * long side, as RGBA8. Mapping for read flushes the batches writing it. */
+int
+mg_texture_dump(void *tex, unsigned level, unsigned slice, unsigned maxdim, uint8_t *out, unsigned *ow,
+                unsigned *oh, const char **fmt)
+{
+   struct pipe_resource *r = tex;
+   unsigned w = u_minify(r->width0, level), h = u_minify(r->height0, level);
+   const struct util_format_description *desc = util_format_description(r->format);
+   *fmt = util_format_short_name(r->format);
+   if (!desc || desc->block.width != 1 || desc->block.height != 1 || !w || !h)
+      return -1;
+   unsigned scale = (MAX2(w, h) + maxdim - 1) / maxdim;
+   if (!scale)
+      scale = 1;
+   *ow = w / scale ? w / scale : 1;
+   *oh = h / scale ? h / scale : 1;
+   unsigned bpp = desc->block.bits / 8;
+   struct pipe_box box;
+   u_box_3d(0, 0, r->target == PIPE_TEXTURE_3D ? 0 : slice, w, h, 1, &box);
+   struct pipe_transfer *t = NULL;
+   pthread_mutex_lock(&mg_mutex);
+   const uint8_t *map = mg_pipe->texture_map(mg_pipe, r, level, PIPE_MAP_READ, &box, &t);
+   if (map) {
+      for (unsigned y = 0; y < *oh; y++)
+         for (unsigned x = 0; x < *ow; x++)
+            util_format_unpack_rgba_8unorm_rect(r->format, out + (y * *ow + x) * 4, 4,
+                                                map + (size_t)(y * scale) * t->stride + (size_t)(x * scale) * bpp,
+                                                t->stride, 1, 1);
+      mg_pipe->texture_unmap(mg_pipe, t);
+   }
+   pthread_mutex_unlock(&mg_mutex);
+   return map ? 0 : -1;
 }
 
 /* ---- samplers: MTLSamplerDescriptor fields ---- */
