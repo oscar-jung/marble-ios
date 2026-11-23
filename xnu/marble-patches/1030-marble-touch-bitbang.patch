@@ -1,0 +1,201 @@
+marble: touch over bit-banged SPI (touch stage 7)
+
+SE4 only runs in GSI mode on marble and its first GO resets the SoC
+(stages 2-6), so drive gpio16..19 as plain GPIOs instead: gpio18 SCLK,
+gpio17 MOSI, gpio16 MISO, gpio19 CS, SPI mode 0, ~500 kHz. The pin roles
+and the approach come from jebbranch/ios-port-marble (Apache-2.0), which
+found them by probing; the code here is our own. Bit-banging is the
+default; marbletouchgsi=N still takes the GPI path, marbletouchbb=0 the
+FIFO one.
+
+The event loop fixes two bugs that kept touches from reaching iOS: the
+finger count is the low nibble of report byte 2 (not of the status byte),
+and positions are in 0.1-pixel units (10797 x 23999 on the 1080 x 2400
+panel). It also checks the head and point checksums, skips non-finger
+contacts (types 1 and 3), clears 4 bytes after each report, and logs the
+IRQ level every ~5 s and the first 40 report heads.
+
+--- a/bsd/dev/marble_touch.c
++++ b/bsd/dev/marble_touch.c
+@@ -249,6 +249,55 @@
+ 
+ static void gpio_out(int n, int v) { mwr(tlmm, GPIO_IO(n), v ? 2 : 0); }
+ static int gpio_in(int n) { return mrd(tlmm, GPIO_IO(n)) & 1; }
++
++/*
++ * SPI by bit-banging the four SE4 pins as plain GPIOs (touch stage 7). SE4
++ * itself only runs in GSI mode on marble, and its first GO resets the SoC
++ * (stages 2-6). The touch IC is fine with a slow clock. Pin roles as on
++ * jebbranch/ios-port-marble (Apache-2.0), which found them by probing:
++ * gpio18 SCLK, gpio17 MOSI, gpio16 MISO, gpio19 CS. SPI mode 0, MSB first.
++ */
++#define BB_MISO         16
++#define BB_MOSI         17
++#define BB_CLK          18
++static int use_bb;
++
++static void
++bb_setup(void)
++{
++	gpio_out(GP_CS, 1);
++	gpio_out(BB_CLK, 0);
++	gpio_out(BB_MOSI, 0);
++	gpio_cfg(GP_CS, 0, 3, 6, 1);
++	gpio_cfg(BB_CLK, 0, 0, 6, 1);
++	gpio_cfg(BB_MOSI, 0, 0, 6, 1);
++	gpio_cfg(BB_MISO, 0, 3, 6, 0);
++}
++
++static int
++bb_xfer(const uint8_t *tx, uint8_t *rx, uint32_t len)
++{
++	gpio_out(GP_CS, 0);
++	delay(1);
++	for (uint32_t i = 0; i < len; i++) {
++		uint8_t out = tx[i], in = 0;
++		for (int bit = 7; bit >= 0; bit--) {
++			gpio_out(BB_MOSI, (out >> bit) & 1);
++			delay(1);
++			gpio_out(BB_CLK, 1);            /* the IC samples MOSI, we sample MISO */
++			in = (uint8_t)(in << 1 | gpio_in(BB_MISO));
++			delay(1);
++			gpio_out(BB_CLK, 0);
++		}
++		if (rx) {
++			rx[i] = in;
++		}
++	}
++	delay(1);
++	gpio_out(GP_CS, 1);
++	delay(2);
++	return 0;
++}
+ 
+ /* ---- 3/4. SE4 clocks and GENI SPI ---- */
+ 
+@@ -994,7 +1043,7 @@
+ 	for (uint32_t i = 0; i < n; i++) {
+ 		sbuf[8 + i] = 0;
+ 	}
+-	if ((use_gsi ? spi_gsi_xfer(sbuf, rbuf, n + 8) : spi_xfer(sbuf, rbuf, n + 8))) {
++	if ((use_bb ? bb_xfer(sbuf, rbuf, n + 8) : use_gsi ? spi_gsi_xfer(sbuf, rbuf, n + 8) : spi_xfer(sbuf, rbuf, n + 8))) {
+ 		return -1;
+ 	}
+ 	for (uint32_t i = 0; i < n; i++) {
+@@ -1015,7 +1064,7 @@
+ 	for (uint32_t i = 0; i < n; i++) {
+ 		sbuf[5 + i] = in[i];
+ 	}
+-	return use_gsi ? spi_gsi_xfer(sbuf, NULL, n + 5) : spi_xfer(sbuf, NULL, n + 5);
++	return use_bb ? bb_xfer(sbuf, NULL, n + 5) : use_gsi ? spi_gsi_xfer(sbuf, NULL, n + 5) : spi_xfer(sbuf, NULL, n + 5);
+ }
+ 
+ static uint16_t le16(const uint8_t *p) { return (uint16_t)(p[0] | p[1] << 8); }
+@@ -1100,7 +1149,15 @@
+ 		gpio_cfg(n, 1, 0, 6, 0);
+ 	}
+ 	gpio_cfg(GP_CS, 1, 3, 6, 0);
+-	if (se_up()) {
++	/* bit-banged SPI unless the GPI path is asked for (marbletouchgsi) */
++	uint32_t gsi_try = 0, bb = 1;
++	(void)PE_parse_boot_argn("marbletouchgsi", &gsi_try, sizeof(gsi_try));
++	(void)PE_parse_boot_argn("marbletouchbb", &bb, sizeof(bb));
++	use_bb = bb && !gsi_try;
++	if (use_bb) {
++		printf("MARBLE TOUCH: SPI bit-banged on gpio16..19 (SE4 is GSI only)\n");
++		bb_setup();
++	} else if (se_up()) {
+ 		printf("MARBLE TOUCH: SE4 not usable, stopping\n");
+ 		return;
+ 	}
+@@ -1156,9 +1213,18 @@
+ 		return;
+ 	}
+ 	printf("MARBLE TOUCH: polling\n");
++	/*
++	 * GT9916R report at touch_addr: 8-byte head (status, -, count in the low
++	 * nibble of byte 2, ..., u16 sum of bytes 0..5), then 8 bytes per point
++	 * (id << 4 | type, -, x, y, w as u16) and a u16 sum of the point bytes.
++ * Panel units are 0.1 pixel.
++	 */
+ 	int down[10] = { 0 }, lx[10] = { 0 }, ly[10] = { 0 };
+-	unsigned errs = 0;
+-	for (;;) {
++	unsigned errs = 0, logged = 0;
++	for (unsigned iter = 0;; iter++) {
++		if (iter % 600 == 0) {
++			printf("MARBLE TOUCH: poll %u irq %d\n", iter, gpio_in(GP_IRQ));
++		}
+ 		msleep_(8);
+ 		if (gpio_in(GP_IRQ)) {
+ 			continue;               /* no event pending (active low) */
+@@ -1171,20 +1237,45 @@
+ 			continue;
+ 		}
+ 		uint8_t st = ev[0];
+-		if (st & 0x80) {
+-			uint32_t n = st & 0x0f;
++		uint32_t n = ev[2] & 0x0f, hsum = 0;
++		for (int i = 0; i < 6; i++) {
++			hsum += ev[i];
++		}
++		if (logged < 40) {
++			logged++;
++			printf("MARBLE TOUCH: ev %02x %02x %02x %02x %02x %02x %02x %02x | %02x %02x %02x %02x %02x %02x\n",
++			    ev[0], ev[1], ev[2], ev[3], ev[4], ev[5], ev[6], ev[7], ev[8], ev[9], ev[10], ev[11], ev[12], ev[13]);
++		}
++		if ((hsum & 0xffff) != le16(ev + 6)) {
++			if (errs++ % 50 == 0) {
++				printf("MARBLE TOUCH: head checksum %#x != %#x\n", hsum & 0xffff, le16(ev + 6));
++			}
++		} else if (st & 0x80) {
+ 			if (n > 10) {
+ 				n = 10;
+ 			}
+ 			if (n > 2) {
+ 				(void)gd_read(touch_addr + 26, ev + 26, 8 * (n - 2));
+ 			}
++			uint32_t psum = 0;
++			for (uint32_t i = 0; i < 8 * n; i++) {
++				psum += ev[8 + i];
++			}
+ 			int seen[10] = { 0 };
++			if (n && (psum & 0xffff) != le16(ev + 8 + 8 * n)) {
++				if (errs++ % 50 == 0) {
++					printf("MARBLE TOUCH: point checksum %#x != %#x\n", psum & 0xffff, le16(ev + 8 + 8 * n));
++				}
++				goto ack;
++			}
+ 			for (uint32_t i = 0; i < n; i++) {
+ 				const uint8_t *t = ev + 8 + 8 * i;
+-				int id = t[0] >> 4, x = le16(t + 2), y = le16(t + 4);
+-				if (id >= 10) {
+-					continue;
++				/* positions come in 0.1-pixel units (10797 x 23999 on the 1080 x 2400 panel) */
++				int id = t[0] >> 4, type = t[0] & 0x0f, x = le16(t + 2) / 10, y = le16(t + 4) / 10;
++				x = x > 1079 ? 1079 : x;
++				y = y > 2399 ? 2399 : y;
++				if (id >= 10 || type == 1 || type == 3) {
++					continue;       /* not a finger contact */
+ 				}
+ 				seen[id] = 1;
+ 				down[id] = 1;
+@@ -1198,12 +1289,14 @@
+ 					sweet_hid_touch(id, 0, lx[id], ly[id]);
+ 				}
+ 			}
+-		}
+-		if (st & 0x40) {
++		} else if (st & 0x40) {
+ 			printf("MARBLE TOUCH: request %#x\n", ev[2]);
+ 		}
+-		uint8_t zero = 0;
+-		(void)gd_write(touch_addr, &zero, 1);
++ack:
++		{
++			uint8_t zero[4] = { 0 };
++			(void)gd_write(touch_addr, zero, sizeof(zero));
++		}
+ 	}
+ }
+ 

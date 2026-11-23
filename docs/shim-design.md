@@ -733,3 +733,20 @@ ios-sweet 패치를 적용한 트리(`xnu-8796.141.3` + 0001–0081 + 1000)를 �
   - DTBO 핀(`mi_ts_spi_active`, `mi_ts_cs_active`)은 함수가 같음(qup4). 드라이브 세기만 다름(6/16 mA)
   - 순정 GPI/GENI/SPI 드라이버에는 SCM 호출이 없음
 - 결론: 클록, 핀, 레지스터는 다 맞췄는데도 리셋함. 남은 후보는 보이지 않는 보안 설정(TZ xPU, 하이퍼바이저가 우리 VM에 주는 QUP/DMA 권한). 다른 접근이 필요함
+
+### 2026-11-23 — 터치 7단계: GPIO bit-bang SPI로 터치 동작 ✅ (`build-local/logs/touch-bb-4..5.log`, 패치 1030)
+- 참고: jebbranch/ios-port-marble (Apache-2.0)의 터치 패치(0089–0092)
+  - SE4와 GPI를 아예 쓰지 않음. gpio16–19를 일반 GPIO로 두고 SPI를 직접 흉내 냄
+  - 핀 역할은 그쪽이 시험으로 찾은 것: **gpio18 SCLK, gpio17 MOSI, gpio16 MISO, gpio19 CS**
+  - 코드는 우리가 새로 작성함
+- 구현 (`marble_touch.c`):
+  - `bb_xfer`: SPI mode 0, MSB first, 비트마다 `delay(1)`(약 500 kHz)
+  - 기본값이 bit-bang. `marbletouchgsi=N`이면 GPI 경로, `marbletouchbb=0`이면 FIFO 경로
+- 결과 1: Goodix 응답함
+  - confirm 왕복 OK, 펌웨어 BERLIN / 9916R, 터치 데이터 주소 `0x10308`
+- 이벤트가 iOS에 안 가던 버그 두 개:
+  - 손가락 수는 리포트 **byte 2의 하위 니블**(우리는 상태 byte 0에서 읽고 있었음 → 늘 0)
+  - 좌표 단위가 **0.1픽셀**(1080×2400 패널에 10797×23999) → 10으로 나눔
+  - 헤더/포인트 체크섬 확인, 손가락이 아닌 접촉(type 1, 3)은 거름, 리포트를 읽은 뒤 4바이트를 지움
+- **결과 2**: 잠금화면 쓸어 올리기로 잠금 해제됨(사용자 확인)
+- shim 기본 커맨드라인을 `sweettouch=1`로 바꿈

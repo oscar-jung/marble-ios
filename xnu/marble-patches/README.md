@@ -14,5 +14,6 @@ These are applied after the ios-sweet patch set (`third_party/ios-sweet/xnu/patc
 - `1009-marble-psci-reset.patch`: `halt_all_cpus()` falls back to PSCI SYSTEM_RESET / SYSTEM_OFF (SMC) when `PEHaltRestart` returns, as it does on marble, after 300 ms for the USB console. Makes `reboot(2)` work.
 - `1010-marble-ufs-raw-io.patch`: raw UFS partition I/O (`/dev/rufsroot0`, physio). The buffer is the caller's user memory, so `sweet_ufs_strategy` copies with `copyout`/`copyin` for `B_PHYS` bufs; the kernel `memcpy` to the user address took a data abort.
 - `1029-marble-touch-gsi-clock.patch`: diagnostic boot-args for the touch GSI path: CONFIG0 clock level/divider (`marbletouchsrc`, `marbletouchdiv`) and the S4 RCG HW_CLK_CTRL bit (`marbletouchhwctl=1`). The first GO still resets the SoC.
+- `1030-marble-touch-bitbang.patch`: touch over SPI bit-banged on gpio16..19 (SE4 is GSI only and its GPI path resets the SoC); pin roles from jebbranch/ios-port-marble (Apache-2.0). Fixes the GT9916R report parsing (finger count in byte 2, 0.1-pixel positions, checksums). Touch works: swipe-up unlocks.
 
 These need the marble ADT from `tools/mkadt_marble.py` and the cmdline `sweettouch=0 sweetkeys=0` (the sweet touch/keys drivers poke SM7150 addresses; battery is off by default; USB is `sweetusb=3` in shim/'s cmdline, UFS without `/sweet-ufs`).
