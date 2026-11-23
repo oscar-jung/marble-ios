@@ -719,3 +719,17 @@ ios-sweet 패치를 적용한 트리(`xnu-8796.141.3` + 0001–0081 + 1000)를 �
   - SMR/CB 번호: Android 5/5, 우리 112/74
   - 부팅 경로: Android는 Gunyah 아래 정식 HLOS VM. 우리 XNU는 같은 ABL에서 시작하지만, 하이퍼바이저가 우리 VM에 무엇을 허용하는지(디바이스 S2, QUP 접근)가 다를 수 있음
   - GPU도 SCM 조리개 호출 전에는 같은 종류의 보안 리셋(`pdreason 0x2`)을 냈음
+
+### 2026-11-23 — 터치 6단계: SE4 클록 비교 (`build-local/logs/gpi-21..22.log`, 패치 1029)
+- Android 덤프(`regdump-se4`, `regdump-gcc`)와 다른 점은 클록 쪽뿐이었음
+  - SE4: Android는 `SE_GENI_CLK_SEL` 6, `M_CLK_CFG` 0x71(분주 7). 우리는 0과 0x11(XO 레벨)
+  - S4 RCG: Android `CFG_RCGR` 0x00100000(HW_CLK_CTRL), DFS 현재 레벨 6. 우리 CFG 0x1
+  - DFS 레벨: 우리 perf0 = XO(0x1), perf1–5 = GPLL0_EVEN/1(0x2601), **perf6 = GPLL0_EVEN/3(0x605) = 100 MHz**. Android perf0–3 = 0x2601
+- 시험(boot-arg, 패치 1029):
+  - `marbletouchsrc=6 marbletouchdiv=7`: CONFIG0 = `00060007`로 Android와 같은 클록(약 14 MHz) → **GO에서 리셋** (gpi-21)
+  - 그리고 `marbletouchhwctl=1`(RCG CFG bit 20, `cfg 0x100001`) → **리셋** (gpi-22)
+- 확인한 것:
+  - DT의 SE4는 `qcom,shared_se`/`shared_ee`/`le-vm`이 아님 → LOCK/UNLOCK TRE 필요 없음
+  - DTBO 핀(`mi_ts_spi_active`, `mi_ts_cs_active`)은 함수가 같음(qup4). 드라이브 세기만 다름(6/16 mA)
+  - 순정 GPI/GENI/SPI 드라이버에는 SCM 호출이 없음
+- 결론: 클록, 핀, 레지스터는 다 맞췄는데도 리셋함. 남은 후보는 보이지 않는 보안 설정(TZ xPU, 하이퍼바이저가 우리 VM에 주는 QUP/DMA 권한). 다른 접근이 필요함

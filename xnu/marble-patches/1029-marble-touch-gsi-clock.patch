@@ -1,0 +1,74 @@
+marble: touch GSI clock options (touch stage 6, diagnostic)
+
+Boot-args for the SE4 SPI-over-GPI bring-up: marbletouchsrc / marbletouchdiv
+pick the CONFIG0 TRE's DFS level and divider (default XO level 0 / SCLK_DIV;
+Android runs SE4 at level 6 = GPLL0_EVEN/3, div 7), marbletouchhwctl=1 sets
+HW_CLK_CTRL (bit 20) in the S4 RCG's CFG_RCGR as Android leaves it. Also logs
+DFS perf levels 4..7. Neither changes the result: the first GO still resets
+the SoC (gpi-21, gpi-22).
+
+--- a/bsd/dev/marble_touch.c
++++ b/bsd/dev/marble_touch.c
+@@ -339,6 +339,8 @@
+ 	 * GPI DMA engine (gpi_dma0 0x900000, apps SMMU stream 0x5b6): not yet.
+ 	 */
+ 	/* RCG DFS state: a GSI CONFIG0 names a DFS level (clk_src), not a mux input */
++	printf("MARBLE TOUCH: s4 rcg perf4..7 %#x %#x %#x %#x\n", mrd(gcc, GCC_S4_RCG + 0x2c),
++	    mrd(gcc, GCC_S4_RCG + 0x30), mrd(gcc, GCC_S4_RCG + 0x34), mrd(gcc, GCC_S4_RCG + 0x38));
+ 	printf("MARBLE TOUCH: s4 rcg dfsr %#x perf0..3 %#x %#x %#x %#x, se clk_sel %#x m_clk_cfg %#x cgc %#x dma_gen %#x out %#x\n",
+ 	    mrd(gcc, GCC_S4_RCG + 0x14), mrd(gcc, GCC_S4_RCG + 0x1c), mrd(gcc, GCC_S4_RCG + 0x20),
+ 	    mrd(gcc, GCC_S4_RCG + 0x24), mrd(gcc, GCC_S4_RCG + 0x28), mrd(se, SE_GENI_CLK_SEL),
+@@ -483,6 +485,7 @@
+  * SEs: driving SE4 from gpii 1 or 2 reset the SoC at the first GO (gpi-5..13).
+  */
+ static uint32_t gsi_mode_arg;
++static uint32_t gsi_clk_src, gsi_clk_div = SCLK_DIV; /* CONFIG0 clock, see spi_gsi_xfer */
+ static uint32_t GPII = 0u;              /* boot-arg marblegpii for experiments */
+ #define GPI_SEID        4u
+ #define GPI_PROTO_SPI   1u
+@@ -656,6 +659,23 @@
+ 	gb_pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)gb));
+ 	PE_parse_boot_argn("marblegpii", &GPII, sizeof(GPII));
+ 	PE_parse_boot_argn("marbletouchgsi", &gsi_mode_arg, sizeof(gsi_mode_arg));
++	PE_parse_boot_argn("marbletouchsrc", &gsi_clk_src, sizeof(gsi_clk_src));
++	PE_parse_boot_argn("marbletouchdiv", &gsi_clk_div, sizeof(gsi_clk_div));
++	printf("MARBLE TOUCH: CONFIG0 clock: DFS level %u, div %u\n", gsi_clk_src, gsi_clk_div);
++	/*
++	 * Android leaves the S4 RCG with CFG_RCGR 0x00100000 (HW_CLK_CTRL, bit 20:
++	 * gcc-waipio HW_CLK_CTRL_MODE); the boot chain leaves 0x1. marbletouchhwctl=1
++	 * sets it before the GPI path.
++	 */
++	uint32_t hwctl = 0;
++	if (PE_parse_boot_argn("marbletouchhwctl", &hwctl, sizeof(hwctl)) && hwctl) {
++		mwr(gcc, GCC_S4_RCG + 4, mrd(gcc, GCC_S4_RCG + 4) | (1u << 20));
++		mwr(gcc, GCC_S4_RCG, mrd(gcc, GCC_S4_RCG) | 1u); /* CMD_RCGR UPDATE */
++		for (int i = 0; i < 1000 && (mrd(gcc, GCC_S4_RCG) & 1u); i++) {
++			delay(1);
++		}
++		printf("MARBLE TOUCH: s4 rcg hw clk ctrl: cmd %#x cfg %#x\n", mrd(gcc, GCC_S4_RCG), mrd(gcc, GCC_S4_RCG + 4));
++	}
+ 	if (GPII > 6) {
+ 		GPII = 0;
+ 	}
+@@ -809,6 +829,11 @@
+ 	printf("MARBLE REGS %s: gcc vote %08x s4 cbcr %08x rcg %08x %08x dfsr %08x\n", tag, mrd(gcc, GCC_VOTE),
+ 	    mrd(gcc, 0x274dc), mrd(gcc, GCC_S4_RCG), mrd(gcc, GCC_S4_RCG + 4), mrd(gcc, GCC_S4_RCG + 0x14));
+ }
++/*
++ * CONFIG0 clock: DFS level (clk_src) and divider. Default XO (level 0) /
++ * SCLK_DIV. Android runs SE4 at level 6 / 7 (regdump-se4: SE_GENI_CLK_SEL 6,
++ * M_CLK_CFG 0x71): boot-args marbletouchsrc / marbletouchdiv.
++ */
+ static uint32_t gsi_ieot = 1u << 9;     /* marbletouchgsi=5: no completion events (no GPI writes) */
+ 
+ /*
+@@ -895,7 +920,8 @@
+ 		    0x10u << 16 | (1u << 9));
+ 	}
+ 	/* CONFIG0: word 8 (len 4), CPOL/CPHA 0, pack; clock XO (src 0) / SCLK_DIV */
+-	tre_put(GB_TX, &tx_wp, 4u | (1u << 24) | (1u << 25), 0, SCLK_DIV, 0x22u << 16 | 1u /* chain */);
++	tre_put(GB_TX, &tx_wp, 4u | (1u << 24) | (1u << 25), 0, gsi_clk_div | gsi_clk_src << 16,
++	    0x22u << 16 | 1u /* chain */);
+ 	/* GO: cmd duplex (3) or tx (1), cs 0, rx_len */
+ 	tre_put(GB_TX, &tx_wp, rx ? 3u : 1u, 0, rx ? len : 0, 0x20u << 16 | 1u /* chain */ | (rx ? 1u << 11 : 0));
+ 	tre_put(GB_TX, &tx_wp, (uint32_t)(gb_dev + GB_TXBUF), (uint32_t)((gb_dev + GB_TXBUF) >> 32), len,
