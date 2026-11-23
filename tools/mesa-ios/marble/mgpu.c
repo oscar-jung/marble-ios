@@ -24,6 +24,7 @@
 #include "frontend/drm_driver.h"
 #include "freedreno_drm_public.h"
 #include "freedreno_resource.h"
+#include "drm/freedreno_priv.h"
 #include "drm-uapi/drm_fourcc.h"
 #include "util/blob.h"
 #include "util/driconf.h"
@@ -95,6 +96,13 @@ mg_open_locked(void)
    if (!mg_screen)
       return -1;
    mg_pipe = mg_screen->context_create(mg_screen, NULL, 0);
+   /* one kernel ring orders every submit, so imported (shared) BOs need no
+    * implicit sync: without this, freedreno never merges submits that touch
+    * them and every batch dependency was its own kernel submit (R3d) */
+   /* R3d: merged submits hung the a7xx (fence wait timed out, pf7): opt-in
+    * with MG_MERGE_SUBMITS=1 until that is understood */
+   if (mg_pipe && getenv("MG_MERGE_SUBMITS"))
+      fd_context(mg_pipe)->pipe->no_implicit_sync = true;
    if (!mg_pipe)
       return -1;
    static struct util_debug_callback cb = { .debug_message = debug_message };

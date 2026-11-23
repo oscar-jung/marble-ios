@@ -95,6 +95,7 @@ struct mg_state {
    unsigned cull, winding, fill;       /* MTLCullMode, MTLWinding, MTLTriangleFillMode */
 };
 /* MTLPrimitiveType; index_size 0: not indexed; index_res NULL: index_ptr is CPU memory */
+void mg_draw_prof(double out[7]); /* R3d: ms in lock, state, vertex buffers, bind_stage, draw_vbo; draws; temp vbs */
 int mg_draw(const struct mg_state *s, unsigned prim, unsigned start, unsigned count, unsigned instances,
             unsigned base_instance, int base_vertex, unsigned index_size, void *index_res, const void *index_ptr,
             unsigned index_offset);

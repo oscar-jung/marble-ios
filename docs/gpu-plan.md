@@ -571,3 +571,32 @@ R3(실제 MTLDevice)를 네 단계로 나눔:
 - **결과**: 메뉴 이름이 스크롤해도 모두 정상(사용자 확인). 그리기 16150번까지 건너뜀 0
 - Wi-Fi 줄 오른쪽 값(검은 사각형이던 것)도 같은 빌드에서 정상(사용자 확인)
 - 남은 것: 작은 위젯(포맷 542, `Tipc`)
+
+### 2026-11-23 — G5 R3d: 프레임 시간 (`build-local/logs/gpuperf-9.log`, 패치 1031)
+- 사용자 피드백: 스크롤이 버벅이고, 커널 콘솔 글자가 화면을 덮음
+- **화면 쪽**:
+  - `sweetfb_hz`가 기본 10(초당 10번 패널 복사)이었음 → 60으로
+  - 패널 복사(CPU memcpy, 약 10 MB)는 평균 1.9 ms, 최대 4.3 ms → 병목 아님
+  - `sweetfb_noconsole=1`: 첫 프레임 이후 콘솔이 화면에 안 그려짐
+  - 둘 다 shim 기본 커맨드라인에 넣음
+- **측정 추가**:
+  - 명령 버퍼마다 encode(생성→commit) / flush / gpu(완료까지) 시간
+  - mgpu 호출별 시간, `mg_draw` 구간별 시간, 커널 submit 횟수와 시간
+  - 2초마다 `MarbleMetal: ...` 로그
+- **고친 것**:
+  1. 커널이 submit마다, 그리고 wait 뒤마다 CPU쪽 BO 전체(100 MB 이상)의 캐시를 비웠음
+     - 이제 submit은 BO 목록에 있는 것만 비움(marbledrm이 목록을 넘김)
+     - CPU가 GPU 결과를 읽을 때는 `CPU_PREP`에서 그 BO 하나만(selector 7), 화면 복사는 읽는 줄만 비움
+     - gpu 단계 9 ms → 1 ms. 예전 동작은 `marblegpuflush=1`
+  2. `mg_draw`가 매 draw마다 모든 상태를 다시 묶었음 → 바뀐 것만 묶음. 효과는 작았음
+- **남은 병목**: draw 시간 대부분이 freedreno `draw_vbo` 안의 **커널 submit**
+  - CA가 오프스크린 결과를 다음 패스에서 읽을 때마다 배치를 바로 제출함
+  - 스크롤 중 2초에 submit 약 680번, 한 번에 약 1.8 ms
+- **submit 합치기 시도**: `no_implicit_sync` + `should_defer`의 BO 한도 30 → 1024(`mesa-ios.patch`), IB 한도 256
+  - draw 0.35 → 0.06 ms, submit 214 → 40/2초로 빨라짐
+  - 그러나 **GPU 행**: `wait 681 timed out`, rbbm busy, rptr 멈춤 (`gpuperf-merge-hang.log`) → 글리치
+  - 지금은 `MG_MERGE_SUBMITS=1`일 때만 켜짐
+- **결과**: 글리치 없음, 조금 부드러워짐(사용자 확인)
+- 다음:
+  - submit 하나의 비용 1.8 ms 줄이기(큰 렌더 타깃 BO의 캐시 청소가 유력)
+  - 합친 submit이 a7xx를 멈추게 하는 원인 찾기

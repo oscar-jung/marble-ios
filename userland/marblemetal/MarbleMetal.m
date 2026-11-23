@@ -32,6 +32,7 @@
 #include <stdlib.h>
 #include <mach/mach.h>
 #include <dlfcn.h>
+#include <pthread.h>
 
 extern const char *_protocol_getMethodTypeEncoding(Protocol *proto, SEL sel, BOOL isRequiredMethod,
     BOOL isInstanceMethod);

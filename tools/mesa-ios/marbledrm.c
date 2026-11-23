@@ -22,6 +22,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <pthread.h>
+#include <time.h>
 #include <unistd.h>
 
 #include <xf86drm.h>
@@ -215,14 +216,32 @@ gem_info(struct drm_msm_gem_info *r)
    }
 }
 
+/* R3d: kernel submits and the time they take */
+static double sub_ms, sub_n;
+
+void marbledrm_submit_prof(double out[2]);
+
+void
+marbledrm_submit_prof(double out[2])
+{
+   pthread_mutex_lock(&lock);
+   out[0] = sub_n;
+   out[1] = sub_ms;
+   sub_n = sub_ms = 0;
+   pthread_mutex_unlock(&lock);
+}
+
 static int
 gem_submit(struct drm_msm_gem_submit *r)
 {
    const struct drm_msm_gem_submit_cmd *cmds = (const void *)(uintptr_t)r->cmds;
    const struct drm_msm_gem_submit_bo *bos = (const void *)(uintptr_t)r->bos;
-   uint8_t ibs[64 * 16];
+   /* IBs (16 bytes each), then the kernel handles of every BO in the submit:
+    * the kernel cleans only those (R3d) */
+   /* up to 256 IBs: freedreno merges deferred submits into one (R3d) */
+   static uint8_t ibs[256 * 16 + 4 * 4096];
    unsigned n = 0;
-   for (unsigned i = 0; i < r->nr_cmds && n < 64; i++) {
+   for (unsigned i = 0; i < r->nr_cmds && n < 256; i++) {
       if (cmds[i].type != MSM_SUBMIT_CMD_BUF)
          continue;
       uint32_t h = bos[cmds[i].submit_idx].handle;
@@ -237,9 +256,22 @@ gem_submit(struct drm_msm_gem_submit *r)
    }
    if (!n)
       return -EINVAL;
-   uint64_t seq;
+   size_t len = 16 * n;
+   for (unsigned i = 0; i < r->nr_bos && i < 4096; i++) {
+      uint32_t h = bos[i].handle;
+      uint32_t kh = valid(h) ? (uint32_t)bo[h].khandle : 0;
+      memcpy(ibs + len, &kh, 4);
+      len += 4;
+   }
+   uint64_t seq, nib = n;
    uint32_t no = 1;
-   if (IOConnectCallMethod(conn, 2, NULL, 0, ibs, 16 * n, &seq, &no, NULL, NULL) != KERN_SUCCESS)
+   struct timespec ts0, ts1;
+   clock_gettime(CLOCK_MONOTONIC, &ts0);
+   kern_return_t kr = IOConnectCallMethod(conn, 2, &nib, 1, ibs, len, &seq, &no, NULL, NULL);
+   clock_gettime(CLOCK_MONOTONIC, &ts1);
+   sub_n++;
+   sub_ms += (ts1.tv_sec - ts0.tv_sec) * 1e3 + (ts1.tv_nsec - ts0.tv_nsec) / 1e6;
+   if (kr != KERN_SUCCESS)
       return -EIO;
    r->fence = last_fence = (uint32_t)seq;
    r->fence_fd = -1;
@@ -306,9 +338,17 @@ drmCommandWrite(int fd, unsigned long idx, void *data, unsigned long size)
    switch (idx) {
    case DRM_MSM_WAIT_FENCE:
       return wait_fence(((struct drm_msm_wait_fence *)data)->fence, 5000);
-   case DRM_MSM_GEM_CPU_PREP:
-      /* every BO idle once the last submit finished */
-      return last_fence ? wait_fence(last_fence, 5000) : 0;
+   case DRM_MSM_GEM_CPU_PREP: {
+      /* every BO idle once the last submit finished; then drop the BO's stale
+       * cache lines, the kernel no longer flushes everything after a wait */
+      int w = last_fence ? wait_fence(last_fence, 5000) : 0;
+      uint32_t h = ((struct drm_msm_gem_cpu_prep *)data)->handle;
+      if (!w && valid(h)) {
+         uint64_t in = bo[h].khandle;
+         IOConnectCallScalarMethod(conn, 7, &in, 1, NULL, NULL);
+      }
+      return w;
+   }
    case DRM_MSM_SUBMITQUEUE_CLOSE:
       return 0;
    default:

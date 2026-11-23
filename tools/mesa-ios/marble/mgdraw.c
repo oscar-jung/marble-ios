@@ -296,6 +296,29 @@ default_sampler(void)
    return s;
 }
 
+
+/*
+ * What is bound now (R3d): CA draws a few quads per pipeline and texture,
+ * and rebinding everything per draw left all freedreno state dirty, so
+ * every draw re-emitted it (0.35 ms per draw). Rebind only what changed.
+ * The context holds references to bound views and buffers, so a pointer
+ * that still matches is still the same object.
+ */
+static struct {
+   void *vs, *fs, *blend, *ve, *dsa, *rast;
+   struct pipe_viewport_state vp;
+   struct pipe_scissor_state sc;
+   uint64_t cb0[2][MG_MAX_BUFFERS];
+   struct { void *res; unsigned off, size; } cb[2][16];
+   const void *cnst[2];
+   void *views[2][MG_MAX_TEXTURES];
+   unsigned nviews[2];
+   void *smp[2][16];
+   int valid;
+} bound;
+
+#define BIND_IF(field, val, call) do { if (bound.field != (val)) { bound.field = (val); call; } } while (0)
+
 static void
 bind_stage(const struct mg_state *s, int st)
 {
@@ -307,8 +330,11 @@ bind_stage(const struct mg_state *s, int st)
       if (s->dev[st] & (1u << n))
          addr[n] = s->buf[st][n].iova ? s->buf[st][n].iova + s->buf[st][n].offset : 0;
    }
-   struct pipe_constant_buffer cb0 = { .user_buffer = addr, .buffer_size = sizeof(addr) };
-   mg_pipe->set_constant_buffer(mg_pipe, stage, 0, &cb0);
+   if (memcmp(bound.cb0[st], addr, sizeof(addr))) {
+      memcpy(bound.cb0[st], addr, sizeof(addr));
+      struct pipe_constant_buffer cb0 = { .user_buffer = addr, .buffer_size = sizeof(addr) };
+      mg_pipe->set_constant_buffer(mg_pipe, stage, 0, &cb0);
+   }
 
    /* constant buffers */
    for (unsigned n = 0; n < 14; n++) {
@@ -328,11 +354,23 @@ bind_stage(const struct mg_state *s, int st)
       }
       if (cb.buffer_size > 65536)
          cb.buffer_size = 65536;
+      if (cb.buffer) {
+         /* a buffer: same buffer, offset and size bound already? */
+         if (bound.cb[st][n + 1].res == cb.buffer && bound.cb[st][n + 1].off == cb.buffer_offset &&
+             bound.cb[st][n + 1].size == cb.buffer_size)
+            continue;
+         bound.cb[st][n + 1].res = cb.buffer;
+         bound.cb[st][n + 1].off = cb.buffer_offset;
+         bound.cb[st][n + 1].size = cb.buffer_size;
+      } else {
+         bound.cb[st][n + 1].res = NULL; /* user bytes: always copied again */
+      }
       mg_pipe->set_constant_buffer(mg_pipe, stage, n + 1, &cb);
    }
 
    /* module constants */
-   if (s->cnst[st]) {
+   if (s->cnst[st] && bound.cnst[st] != s->cnst[st]) {
+      bound.cnst[st] = s->cnst[st];  /* the pipeline's constant data: fixed */
       struct pipe_constant_buffer cb = { .user_buffer = s->cnst[st], .buffer_size = s->cnst_size[st] };
       mg_pipe->set_constant_buffer(mg_pipe, stage, 15, &cb);
    }
@@ -343,15 +381,33 @@ bind_stage(const struct mg_state *s, int st)
       if (s->view[st][i])
          nv = i + 1;
    }
-   if (nv)
+   if (nv && (nv != bound.nviews[st] || memcmp(bound.views[st], s->view[st], nv * sizeof(void *)))) {
+      bound.nviews[st] = nv;
+      memcpy(bound.views[st], s->view[st], nv * sizeof(void *));
       mg_pipe->set_sampler_views(mg_pipe, stage, 0, nv, 0, (struct pipe_sampler_view **)s->view[st]);
+   }
    /* a6xx: 16 samplers (fd6_texture_key); air2nir puts constexpr sampler k at 12 + k */
    void *smp[16];
    for (unsigned i = 0; i < 12; i++)
       smp[i] = s->smp[st][i] ? s->smp[st][i] : default_sampler();
    for (unsigned k = 0; k < 4; k++)
       smp[12 + k] = s->constexpr_smp[st][k] ? s->constexpr_smp[st][k] : default_sampler();
-   mg_pipe->bind_sampler_states(mg_pipe, stage, 0, 16, smp);
+   if (memcmp(bound.smp[st], smp, sizeof(smp))) {
+      memcpy(bound.smp[st], smp, sizeof(smp));
+      mg_pipe->bind_sampler_states(mg_pipe, stage, 0, 16, smp);
+   }
+}
+
+/* R3d: where mg_draw spends its time (lock, state, vertex buffers, bind_stage, draw_vbo, draws, temp vbs) */
+static double draw_prof[7];
+
+void
+mg_draw_prof(double out[7])
+{
+   pthread_mutex_lock(&mg_mutex);
+   memcpy(out, draw_prof, sizeof(draw_prof));
+   memset(draw_prof, 0, sizeof(draw_prof));
+   pthread_mutex_unlock(&mg_mutex);
 }
 
 int
@@ -362,21 +418,24 @@ mg_draw(const struct mg_state *s, unsigned prim, unsigned start, unsigned count,
    const struct mg_pipeline *p = s->pipeline;
    if (!p || !s->pass || !s->pass->width || !count)
       return -1;
+   double t0 = mg_now_ms();
    pthread_mutex_lock(&mg_mutex);
+   double t1 = mg_now_ms();
    if (cur_pass != s->pass)
       bind_pass(s->pass);
 
-   mg_pipe->bind_vs_state(mg_pipe, p->vs);
-   mg_pipe->bind_fs_state(mg_pipe, p->fs);
-   mg_pipe->bind_blend_state(mg_pipe, p->blend);
-   mg_pipe->bind_vertex_elements_state(mg_pipe, p->ve);
+   BIND_IF(vs, p->vs, mg_pipe->bind_vs_state(mg_pipe, p->vs));
+   BIND_IF(fs, p->fs, mg_pipe->bind_fs_state(mg_pipe, p->fs));
+   BIND_IF(blend, p->blend, mg_pipe->bind_blend_state(mg_pipe, p->blend));
+   BIND_IF(ve, p->ve, mg_pipe->bind_vertex_elements_state(mg_pipe, p->ve));
    static void *dsa;
    if (!dsa) {
       struct pipe_depth_stencil_alpha_state z = { 0 };
       dsa = mg_pipe->create_depth_stencil_alpha_state(mg_pipe, &z);
    }
-   mg_pipe->bind_depth_stencil_alpha_state(mg_pipe, dsa);
-   mg_pipe->bind_rasterizer_state(mg_pipe, rasterizer(s->cull, s->winding, s->fill, s->scissor[2] != 0));
+   BIND_IF(dsa, dsa, mg_pipe->bind_depth_stencil_alpha_state(mg_pipe, dsa));
+   void *rast = rasterizer(s->cull, s->winding, s->fill, s->scissor[2] != 0);
+   BIND_IF(rast, rast, mg_pipe->bind_rasterizer_state(mg_pipe, rast));
 
    /* MTLViewport {x, y, w, h, znear, zfar}: Metal's y points up in NDC, down in the framebuffer */
    const double *v = s->viewport;
@@ -388,15 +447,22 @@ mg_draw(const struct mg_state *s, unsigned prim, unsigned start, unsigned count,
    };
    if (!v[2] && !v[5])
       vp.scale[2] = 1;
-   mg_pipe->set_viewport_states(mg_pipe, 0, 1, &vp);
+   if (memcmp(&bound.vp, &vp, sizeof(vp))) {
+      bound.vp = vp;
+      mg_pipe->set_viewport_states(mg_pipe, 0, 1, &vp);
+   }
    if (s->scissor[2]) {
       unsigned x1 = s->scissor[0] + s->scissor[2], y1 = s->scissor[1] + s->scissor[3];
       struct pipe_scissor_state sc = { .minx = s->scissor[0], .miny = s->scissor[1],
                                        .maxx = x1 < s->pass->width ? x1 : s->pass->width,
                                        .maxy = y1 < s->pass->height ? y1 : s->pass->height };
-      mg_pipe->set_scissor_states(mg_pipe, 0, 1, &sc);
+      if (memcmp(&bound.sc, &sc, sizeof(sc))) {
+         bound.sc = sc;
+         mg_pipe->set_scissor_states(mg_pipe, 0, 1, &sc);
+      }
    }
 
+   double t2 = mg_now_ms();
    /* vertex buffers: Metal buffer index = slot; CPU-only memory goes through a temporary buffer */
    struct pipe_vertex_buffer vb[MG_MAX_BUFFERS] = { 0 };
    struct pipe_resource *tmp[MG_MAX_BUFFERS] = { 0 };
@@ -412,8 +478,10 @@ mg_draw(const struct mg_state *s, unsigned prim, unsigned start, unsigned count,
       }
    }
    mg_pipe->set_vertex_buffers(mg_pipe, p->nvb, vb);
+   double t3 = mg_now_ms();
    bind_stage(s, MG_VS);
    bind_stage(s, MG_FS);
+   double t4 = mg_now_ms();
 
    struct pipe_draw_info info = { .mode = prim_of(prim), .instance_count = instances ? instances : 1,
                                   .start_instance = base_instance, .max_index = ~0u, .index_size = index_size };
@@ -433,6 +501,15 @@ mg_draw(const struct mg_state *s, unsigned prim, unsigned start, unsigned count,
    if (p->fbfetch)
       mg_pipe->texture_barrier(mg_pipe, PIPE_TEXTURE_BARRIER_FRAMEBUFFER);
    mg_pipe->draw_vbo(mg_pipe, &info, 0, NULL, &d, 1);
+   double t5 = mg_now_ms();
+   draw_prof[0] += t1 - t0;
+   draw_prof[1] += t2 - t1;
+   draw_prof[2] += t3 - t2;
+   draw_prof[3] += t4 - t3;
+   draw_prof[4] += t5 - t4;
+   draw_prof[5] += 1;
+   for (unsigned i = 0; i < p->nvb; i++)
+      draw_prof[6] += tmp[i] != NULL;
    for (unsigned i = 0; i < p->nvb; i++)
       pipe_resource_reference(&tmp[i], NULL);
    pthread_mutex_unlock(&mg_mutex);

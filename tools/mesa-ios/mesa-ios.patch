@@ -146,3 +146,21 @@ index e433f29..cd9fa7f 100644
        if (FD_DBG(LAYOUT))
           mesa_loge("invalid size (%" PRIu64 " vs %u) for: %" PRSC_FMT, rsc->layout.size,
                     fd_bo_size(rsc->bo), PRSC_ARGS(prsc));
+diff --git a/src/freedreno/drm/freedreno_ringbuffer_sp.c b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+index f18294c..e8b3cfd 100644
+--- a/src/freedreno/drm/freedreno_ringbuffer_sp.c
++++ b/src/freedreno/drm/freedreno_ringbuffer_sp.c
+@@ -310,8 +310,11 @@ should_defer(struct fd_submit *submit)
+ {
+    struct fd_submit_sp *fd_submit = to_fd_submit_sp(submit);
+ 
+-   /* if too many bo's, it may not be worth the CPU cost of submit merging: */
+-   if (fd_submit->nr_bos > 30)
++   /* if too many bo's, it may not be worth the CPU cost of submit merging
++    * (marble: a kernel submit costs far more than merging BO tables, and
++    * CoreAnimation's batches name 30+ BOs: allow up to 1024)
++    */
++   if (fd_submit->nr_bos > 1024)
+       return false;
+ 
+    /* On the kernel side, with 32K ringbuffer, we have an upper limit of 2k

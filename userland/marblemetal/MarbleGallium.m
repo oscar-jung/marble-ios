@@ -40,13 +40,30 @@ add_protocol(Class c, const char *name)
 
 static volatile unsigned st_buffers, st_buffer_bytes, st_textures, st_imports, st_cbs, st_unknown_formats;
 
+/* R3d: time inside the mgpu calls, summed per kind, logged with cb_timing */
+enum { PF_DRAW, PF_BUFIMPORT, PF_TEXIMPORT, PF_TEXNEW, PF_VIEW, PF_UPLOAD, PF_PASS, PF_N };
+static const char *const pf_name[PF_N] = { "draw", "bufimport", "teximport", "texnew", "view", "upload", "pass" };
+static double pf_ms[PF_N];
+static unsigned pf_n[PF_N];
+static pthread_mutex_t pf_lock = PTHREAD_MUTEX_INITIALIZER;
+static void
+pf_add(int k, double t0)
+{
+	double dt = mg_now_ms() - t0;
+	pthread_mutex_lock(&pf_lock);
+	pf_ms[k] += dt;
+	pf_n[k]++;
+	pthread_mutex_unlock(&pf_lock);
+}
+#define PF(k, stmt) do { double pf_t0 = mg_now_ms(); stmt; pf_add(k, pf_t0); } while (0)
+
 /* ---- buffers ---- */
 
 /* page-aligned task memory the GPU sees (the IOSurface path, R3a) */
 static BOOL
 buffer_gpu(MarbleBuffer *b)
 {
-	b->_res = mg_buffer_import(b->_ptr, (b->_len + MG_PAGE - 1) & ~(MG_PAGE - 1), &b->_iova);
+	PF(PF_BUFIMPORT, b->_res = mg_buffer_import(b->_ptr, (b->_len + MG_PAGE - 1) & ~(MG_PAGE - 1), &b->_iova));
 	if (!b->_res) {
 		lg("MarbleBuffer: import of %p+%lu failed", b->_ptr, b->_len);
 	}
@@ -146,7 +163,7 @@ typedef struct {
 {
 	@synchronized(self) {
 		if (!_view && _res) {
-			_view = mg_view(_res);
+			PF(PF_VIEW, _view = mg_view(_res));
 		}
 	}
 	return _view;
@@ -159,8 +176,10 @@ typedef struct {
 		lg("MarbleTexture %p: replaceRegion without a GPU resource", self);
 		return;
 	}
+	double up_t0 = mg_now_ms();
 	mg_texture_upload(_res, (unsigned)level, (unsigned)slice, (unsigned)r.o.x, (unsigned)r.o.y, (unsigned)r.o.z,
 	    (unsigned)r.s.w, (unsigned)r.s.h, (unsigned)r.s.d, bytes, (unsigned)bpr, (unsigned)bpi);
+	pf_add(PF_UPLOAD, up_t0);
 }
 - (void)replaceRegion:(MGRegion)r mipmapLevel:(unsigned long)level withBytes:(const void *)bytes
     bytesPerRow:(unsigned long)bpr
@@ -212,8 +231,8 @@ new_texture(MTLTextureDescriptor *d)
 {
 	MarbleTexture *t = texture_shell(d);
 	/* MTLTextureUsageRenderTarget = 4 */
-	t->_res = mg_texture_new((unsigned)t->_format, (unsigned)t->_type, (unsigned)t->_w, (unsigned)t->_h,
-	    (unsigned)t->_d, (unsigned)t->_layers, (unsigned)t->_levels, (unsigned)t->_samples, (t->_usage & 4) != 0);
+	PF(PF_TEXNEW, t->_res = mg_texture_new((unsigned)t->_format, (unsigned)t->_type, (unsigned)t->_w, (unsigned)t->_h,
+	    (unsigned)t->_d, (unsigned)t->_layers, (unsigned)t->_levels, (unsigned)t->_samples, (t->_usage & 4) != 0));
 	__sync_fetch_and_add(&st_textures, 1);
 	return t;
 }
@@ -226,7 +245,8 @@ texture_over(MarbleTexture *t, void *ptr, size_t size, unsigned long stride)
 		return;
 	}
 	/* mg_texture_import takes the pages ptr starts in and uses the offset inside them */
-	t->_res = mg_texture_import(ptr, size, (unsigned)t->_format, (unsigned)t->_w, (unsigned)t->_h, (unsigned)stride);
+	PF(PF_TEXIMPORT, t->_res = mg_texture_import(ptr, size, (unsigned)t->_format, (unsigned)t->_w, (unsigned)t->_h,
+	    (unsigned)stride));
 	if (!t->_res) {
 		lg("MarbleTexture: import %p %lux%lu fmt %lu stride %lu failed", ptr, t->_w, t->_h, t->_format, stride);
 	}
@@ -307,7 +327,7 @@ new_sampler(MTLSamplerDescriptor *d)
 	NSMutableArray *_scheduled, *_completed;
 	dispatch_group_t _done;
 	BOOL _submitted;
-	double _t_commit, _t_done;
+	double _t_create, _t_commit, _t_flushed, _t_done;
 	NSString *_label;
 }
 @end
@@ -347,6 +367,7 @@ new_sampler(MTLSamplerDescriptor *d)
 	cb->_completed = [[NSMutableArray alloc] init];
 	cb->_done = dispatch_group_create();
 	dispatch_group_enter(cb->_done);
+	cb->_t_create = mg_now_ms();
 	return [cb autorelease];
 }
 - (id)commandBufferWithUnretainedReferences
@@ -358,6 +379,56 @@ new_sampler(MTLSamplerDescriptor *d)
 	return [self commandBuffer];
 }
 @end
+
+/*
+ * Where a frame's time goes (R3d): per command buffer, encode = creation to
+ * commit (CA building it on the CPU), flush = mg_flush (gallium flush +
+ * kernel submit), gpu = flush to fence signalled. Averages every 2 s.
+ */
+static void
+cb_timing(MarbleCommandBuffer *cb)
+{
+	static pthread_mutex_t m = PTHREAD_MUTEX_INITIALIZER;
+	static double t0, enc, fl, gpu, gmax;
+	static unsigned n;
+	double now = cb->_t_done;
+	pthread_mutex_lock(&m);
+	if (!t0) {
+		t0 = now;
+	}
+	n++;
+	enc += cb->_t_commit - cb->_t_create;
+	fl += cb->_t_flushed - cb->_t_commit;
+	double g = cb->_t_done - cb->_t_flushed;
+	gpu += g;
+	gmax = g > gmax ? g : gmax;
+	if (now - t0 >= 2000) {
+		lg("MarbleMetal: %.1f command buffers/s, avg ms: encode %.2f flush %.2f gpu %.2f (max %.2f)", n * 1000.0 / (now - t0),
+		    enc / n, fl / n, gpu / n, gmax);
+		char b[400];
+		size_t o = 0;
+		pthread_mutex_lock(&pf_lock);
+		for (int k = 0; k < PF_N; k++) {
+			o += (size_t)snprintf(b + o, sizeof(b) - o, " %s %u/%.1fms", pf_name[k], pf_n[k], pf_ms[k]);
+			pf_ms[k] = 0;
+			pf_n[k] = 0;
+		}
+		pthread_mutex_unlock(&pf_lock);
+		lg("MarbleMetal: in mgpu over %.1f s:%s", (now - t0) / 1000, b);
+		double dp[7];
+		mg_draw_prof(dp);
+		lg("MarbleMetal: mg_draw %.0f draws: lock %.1f state %.1f vb %.1f bind %.1f draw_vbo %.1f ms, %.0f temp vbs", dp[5],
+		    dp[0], dp[1], dp[2], dp[3], dp[4], dp[6]);
+		extern void marbledrm_submit_prof(double out[2]);
+		double sp[2];
+		marbledrm_submit_prof(sp);
+		lg("MarbleMetal: %.0f kernel submits, %.1f ms in them", sp[0], sp[1]);
+		t0 = now;
+		n = 0;
+		enc = fl = gpu = gmax = 0;
+	}
+	pthread_mutex_unlock(&m);
+}
 
 @implementation MarbleCommandBuffer
 + (void)initialize
@@ -420,6 +491,7 @@ new_sampler(MTLSamplerDescriptor *d)
 	_status = 2;
 	_t_commit = mg_now_ms();
 	void *fence = mg_flush();
+	_t_flushed = mg_now_ms();
 	NSArray *sched;
 	@synchronized(self) {
 		_status = 3;
@@ -447,6 +519,9 @@ new_sampler(MTLSamplerDescriptor *d)
 		@synchronized(self) {
 			_t_done = mg_now_ms();
 			_status = 4;
+		}
+		cb_timing(self);
+		@synchronized(self) {
 			done = [_completed copy];
 			[_completed removeAllObjects];
 		}
@@ -1103,8 +1178,10 @@ draw(MarbleRenderEncoder *e, unsigned long prim, unsigned long start, unsigned l
 			iptr = ((MarbleBuffer *)ib)->_ptr;
 		}
 	}
-	if (!mg_draw(e->_s, (unsigned)prim, (unsigned)start, (unsigned)count, (unsigned)inst, (unsigned)base_inst,
-	    (int)base_vertex, isize, ires, iptr, (unsigned)ib_off)) {
+	int draw_err;
+	PF(PF_DRAW, draw_err = mg_draw(e->_s, (unsigned)prim, (unsigned)start, (unsigned)count, (unsigned)inst,
+	    (unsigned)base_inst, (int)base_vertex, isize, ires, iptr, (unsigned)ib_off));
+	if (!draw_err) {
 		__sync_fetch_and_add(&st_draws, 1);
 #ifdef MARBLE_DUMP
 		dump_draw(e, 1, prim, start, count, inst, index_type, ib, ib_off);
@@ -1186,7 +1263,9 @@ draw(MarbleRenderEncoder *e, unsigned long prim, unsigned long start, unsigned l
 		float f[4] = { (float)cc.red, (float)cc.green, (float)cc.blue, (float)cc.alpha };
 		memcpy(e->_pass.clear[i], f, sizeof(f));
 	}
-	if (mg_pass_begin(&e->_pass)) {
+	int pass_err;
+	PF(PF_PASS, pass_err = mg_pass_begin(&e->_pass));
+	if (pass_err) {
 		e->_pass.width = 0;
 	}
 	unsigned n = __sync_add_and_fetch(&st_passes, 1);

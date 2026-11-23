@@ -1,0 +1,203 @@
+marble: GPU frame time (G5 R3d)
+
+- Cache maintenance per submitted BO: a submit cleans only the BOs in its
+  BO list (sent after the IBs, selector 2 with scalar 0 = IB count), not
+  every CPU-backed BO (100+ MB with CoreAnimation running); the wait no
+  longer flushes everything. CPU reads of GPU results flush the one BO
+  (new selector 7, from DRM_MSM_GEM_CPU_PREP), and the framebuffer present
+  flushes the rows it copies. Boot-arg marblegpuflush=1 restores the old
+  flush-everything behaviour.
+- Up to 256 IBs per submit (was 64).
+- SweetFramebuffer logs the panel copy time every 300 presents.
+
+--- a/bsd/dev/marble_gpu.c
++++ b/bsd/dev/marble_gpu.c
+@@ -1592,7 +1592,8 @@
+     unsigned *handle, uint64_t *va);
+ int marble_gpu_bo_free(unsigned handle, void *owner, void **cookie);
+ int marble_gpu_bo_next_of(void *owner);
+-int marble_gpu_submit(const uint64_t *ib_va, const uint32_t *ib_dw, unsigned n, uint32_t *seqno);
++int marble_gpu_submit(const uint64_t *ib_va, const uint32_t *ib_dw, unsigned n, const uint32_t *bo_h, unsigned nbo,
++    uint32_t *seqno);
+ int marble_gpu_wait(uint32_t seqno, unsigned timeout_ms);
+ void marble_gpu_flush_cpu(void);
+ 
+@@ -1768,10 +1769,39 @@
+ 	}
+ }
+ 
++/*
++ * Flushing every BO (100 MB and more once CoreAnimation runs) on each
++ * submit and after each wait took several ms per command buffer (R3d).
++ * By default a submit flushes only the BOs its BO list names, and CPU
++ * reads of GPU results flush the one BO (DRM_MSM_GEM_CPU_PREP -> selector
++ * 7). Boot-arg marblegpuflush=1 brings back flushing everything.
++ */
+ int
+-marble_gpu_submit(const uint64_t *ib_va, const uint32_t *ib_dw, unsigned n, uint32_t *seqno)
++marble_gpu_flush_all_mode(void)
+ {
+-	if (!gpu_ready || n == 0 || n > 64) {
++	static int mode = -1;
++	if (mode < 0) {
++		int v = 0;
++		PE_parse_boot_argn("marblegpuflush", &v, sizeof(v));
++		mode = v != 0;
++		printf("MARBLE GPU: cache maintenance %s\n", mode ? "flushes every CPU BO" : "per submitted BO");
++	}
++	return mode;
++}
++
++void
++marble_gpu_flush_bo(unsigned h)
++{
++	if (h > 0 && h < nbos && bos[h].used && bos[h].cpu) {
++		FlushPoC_DcacheRegion(bos[h].kva, (vm_size_t)bos[h].size);
++	}
++}
++
++int
++marble_gpu_submit(const uint64_t *ib_va, const uint32_t *ib_dw, unsigned n, const uint32_t *bo_h, unsigned nbo,
++    uint32_t *seqno)
++{
++	if (!gpu_ready || n == 0 || n > 256) {
+ 		return -1;
+ 	}
+ 	/* room in the ring: 4 dwords per IB + wait-for-idle + fence write */
+@@ -1783,7 +1813,13 @@
+ 		}
+ 		delay(10);
+ 	}
+-	marble_gpu_flush_cpu();
++	if (bo_h && !marble_gpu_flush_all_mode()) {
++		for (unsigned i = 0; i < nbo; i++) {
++			marble_gpu_flush_bo(bo_h[i]);
++		}
++	} else {
++		marble_gpu_flush_cpu();
++	}
+ 	for (unsigned i = 0; i < n; i++) {
+ 		ring_pkt7(CP_INDIRECT_BUFFER, 3);
+ 		ring_out((uint32_t)ib_va[i]);
+--- a/iokit/Kernel/arm/MarbleAccelerator.cpp
++++ b/iokit/Kernel/arm/MarbleAccelerator.cpp
+@@ -64,7 +64,10 @@
+     unsigned *handle, uint64_t *va);
+ int marble_gpu_bo_free(unsigned handle, void *owner, void **cookie);
+ int marble_gpu_bo_next_of(void *owner);
+-int marble_gpu_submit(const uint64_t *ib_va, const uint32_t *ib_dw, unsigned n, uint32_t *seqno);
++int marble_gpu_submit(const uint64_t *ib_va, const uint32_t *ib_dw, unsigned n, const uint32_t *bo_h, unsigned nbo,
++    uint32_t *seqno);
++int marble_gpu_flush_all_mode(void);
++void marble_gpu_flush_bo(unsigned h);
+ int marble_gpu_wait(uint32_t seqno, unsigned timeout_ms);
+ void marble_gpu_flush_cpu(void);
+ }
+@@ -226,10 +229,13 @@
+ 			return kIOReturnBadArgument;
+ 		}
+ 		a->scalarOutput[0] = marble_gpu_wait((uint32_t)a->scalarInput[0], (unsigned)a->scalarInput[1]) ? 1 : 0;
+-		/* drop stale lines: user space reads what the GPU wrote */
+-		IOLockLock(marble_gpu_lock);
+-		marble_gpu_flush_cpu();
+-		IOLockUnlock(marble_gpu_lock);
++		/* drop stale lines: user space reads what the GPU wrote (only in
++		 * marblegpuflush=1 mode; otherwise CPU_PREP flushes the BO it reads) */
++		if (marble_gpu_flush_all_mode()) {
++			IOLockLock(marble_gpu_lock);
++			marble_gpu_flush_cpu();
++			IOLockUnlock(marble_gpu_lock);
++		}
+ 		return kIOReturnSuccess;
+ 	}
+ 	IOLockLock(marble_gpu_lock);
+@@ -257,9 +263,17 @@
+ 	case 2: {
+ 		const uint8_t *in = (const uint8_t *)a->structureInput;
+ 		unsigned n = a->structureInputSize / 16;
+-		uint64_t va[64];
+-		uint32_t dw[64], seq;
+-		if (!in || n == 0 || n > 64 || a->scalarOutputCount < 1) {
++		/* scalar 0, when given: IB count; the BO handles (u32) follow the IBs */
++		const uint32_t *bo_h = NULL;
++		unsigned nbo = 0;
++		if (a->scalarInputCount >= 1 && in && a->scalarInput[0] * 16 <= a->structureInputSize) {
++			n = (unsigned)a->scalarInput[0];
++			bo_h = (const uint32_t *)(const void *)(in + 16 * n);
++			nbo = (a->structureInputSize - 16 * n) / 4;
++		}
++		uint64_t va[256];
++		uint32_t dw[256], seq;
++		if (!in || n == 0 || n > 256 || a->scalarOutputCount < 1) {
+ 			ret = kIOReturnBadArgument;
+ 			break;
+ 		}
+@@ -267,7 +281,7 @@
+ 			memcpy(&va[i], in + 16 * i, 8);
+ 			memcpy(&dw[i], in + 16 * i + 8, 4);
+ 		}
+-		if (marble_gpu_submit(va, dw, n, &seq)) {
++		if (marble_gpu_submit(va, dw, n, bo_h, nbo, &seq)) {
+ 			ret = kIOReturnNotReady;
+ 			break;
+ 		}
+@@ -294,6 +308,14 @@
+ 		}
+ 		break;
+ 	}
++	case 7:
++		/* CPU access to one BO (DRM_MSM_GEM_CPU_PREP): drop its stale lines */
++		if (a->scalarInputCount < 1) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		marble_gpu_flush_bo((unsigned)a->scalarInput[0]);
++		break;
+ 	case 6:
+ 		/* free a buffer object (GEM_CLOSE): unmapped by user space, idle on the GPU */
+ 		if (a->scalarInputCount < 1) {
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -36,7 +36,8 @@
+  */
+ #include "SweetSurface.h"
+ 
+-extern "C" int sweet_console_muted;     /* osfmk/console/serial_console.c */
++extern "C" int sweet_console_muted;
++extern "C" void FlushPoC_DcacheRegion(vm_offset_t va, size_t length);     /* osfmk/console/serial_console.c */
+ 
+ #if defined(SWEET)
+ #include <IOKit/IOService.h>
+@@ -253,7 +254,21 @@
+ 	}
+ 	IOLockUnlock(fb->fLock);
+ 	if (rec != NULL) {
++		/* how long the panel copy takes, every ~300 presents */
++		static uint64_t n, sum, max;
++		uint64_t t0 = mach_absolute_time();
+ 		fb->present(rec);
++		uint64_t dt = mach_absolute_time() - t0;
++		sum += dt;
++		max = dt > max ? dt : max;
++		if (++n % 300 == 0) {
++			uint64_t avg_ns, max_ns;
++			absolutetime_to_nanoseconds(sum / 300, &avg_ns);
++			absolutetime_to_nanoseconds(max, &max_ns);
++			IOLog("SWEET FB: %llu presents (1 per %u vsync), copy avg %llu us max %llu us\n", n, fb->fFlushTicks,
++			    avg_ns / 1000, max_ns / 1000);
++			sum = max = 0;
++		}
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 	}
+ 	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
+@@ -391,6 +406,10 @@
+ 			src = 0;
+ 		}
+ 		if (src != 0 && bpe == 4) {
++			/* the GPU wrote this surface: drop stale lines before reading it
++			 * (the GPU service no longer flushes every buffer after a wait) */
++			uint64_t first = (uint64_t)s->offset + (uint64_t)sy * s->bytesPerRow;
++			FlushPoC_DcacheRegion((vm_offset_t)(src + first), (size_t)(last - first));
+ 			for (int32_t y = 0; y < h; y++) {
+ 				memcpy((void *)(fPixels + (uint64_t)(dy + y) * fRowBytes + (uint64_t)dx * 4),
+ 				    (const void *)(src + s->offset + (uint64_t)(sy + y) * s->bytesPerRow + (uint64_t)sx * 4),
