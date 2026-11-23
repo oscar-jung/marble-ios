@@ -248,6 +248,20 @@ new_iosurface_texture(MTLTextureDescriptor *d, IOSurfaceRef s, unsigned long pla
 		lg("MarbleTexture: IOSurface %u '%c%c%c%c' %zux%zu planes %zu bpe %zu alloc %zu: no linear plane %lu", IOSurfaceGetID(s),
 		    (char)(pf >> 24), (char)(pf >> 16), (char)(pf >> 8), (char)pf, IOSurfaceGetWidth(s), IOSurfaceGetHeight(s),
 		    planes, IOSurfaceGetBytesPerElement(s), IOSurfaceGetAllocSize(s), plane);
+		/* R3c-8: what is it? per-plane layout and (private) compression type */
+		static int (*ctype)(IOSurfaceRef, size_t);
+		if (!ctype) {
+			ctype = (int (*)(IOSurfaceRef, size_t))dlsym(RTLD_DEFAULT, "IOSurfaceGetCompressionTypeOfPlane");
+		}
+		for (size_t i = 0; i < planes; i++) {
+			void *pb = IOSurfaceGetBaseAddressOfPlane(s, i);
+			lg("MarbleTexture:   plane %zu %zux%zu bpe %zu bpr %zu elem %zux%zu off %#lx size %zu ctype %d", i,
+			    IOSurfaceGetWidthOfPlane(s, i), IOSurfaceGetHeightOfPlane(s, i), IOSurfaceGetBytesPerElementOfPlane(s, i),
+			    IOSurfaceGetBytesPerRowOfPlane(s, i), IOSurfaceGetElementWidthOfPlane(s, i),
+			    IOSurfaceGetElementHeightOfPlane(s, i),
+			    pb ? (unsigned long)((char *)pb - (char *)IOSurfaceGetBaseAddress(s)) : 0xffffffffUL,
+			    (size_t)0, ctype ? ctype(s, i) : -1);
+		}
 		return t;
 	}
 	texture_over(t, base, stride * h, stride);

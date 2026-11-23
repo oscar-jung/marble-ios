@@ -550,3 +550,12 @@ R3(실제 MTLDevice)를 네 단계로 나눔:
   - 화면 위쪽의 흰 사각형 2개(위젯 자리로 보임). 미지원 포맷 542(465x465)일 가능성 있음, 확인 안 함
   - "Waiting..." 아이콘은 설치 대기 앱으로 GPU 문제는 아님
   - 터치
+
+### 2026-11-23 — G5 R3c-8 조사: 홈 화면 위쪽 흰 사각형 = 작은 위젯 (`build-local/logs/gpurb4-1.log`)
+- 465×465 = 작은 위젯(155 pt @3x) 2개. backboardd가 받는 IOSurface `'_RB4'`, MTLPixelFormat **542**
+  - 이 surface를 만드는 Metal 클라이언트는 로그에 없음(다른 프로세스가 만들어 넘김)
+- 평면 구성(덤프 추가): plane 0 = 465×465 1바이트(행 간격 512), plane 1 = 465×465 2바이트(오프셋 0x3a200). 압축 타입 0
+  - 8비트 평면 + 16비트 평면이 둘 다 full-res → YCbCr 4:4:4 2평면으로 보임(추정)
+  - `bytesPerRow`는 0으로 나옴 → 지금 경로는 "linear plane 없음"으로 건너뜀
+- 같이 빠진 것: `Tipc` 파이프라인(`PBGRA/Pb3a8/Pw30rXm_TipcA2Xhf_Isrc`). air2ir3가 텍스처 쓰기에서 실패해 팩에 없음
+- 고치려면: 2평면 텍스처(평면별 view) + `Tipc` 셰이더 번역(air.write_texture 지원). 아직 안 함
