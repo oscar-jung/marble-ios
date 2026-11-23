@@ -21,5 +21,6 @@ These are applied after the ios-sweet patch set (`third_party/ios-sweet/xnu/patc
 - `1034-marble-gpu-coherent-test.patch`: `marblegpucoherent=1` maps BOs write-back cacheable and skips cache maintenance. Submits get ~50x cheaper but the screen flickers (the GPU does not snoop CPU caches this way): test switch, off by default.
 - `1035-marble-gpu-surface-seed.patch`: IOSurface-backed BOs are cache-cleaned only when the surface's write seed moved (selector 8 tags a BO with its surface); big-BO clean diagnostics; `marblegpuwc=1` WC-mapping attempt (off: hangs). With 256 KiB Mesa heap blocks a submit cleans ~1.7 MB instead of 12–21 MB.
 - `1036-marble-fb-vsync-pacing.patch`: the vsync timer runs on fixed 16.667 ms deadlines (it rescheduled after the panel copy, ticking every 19–22 ms and making CoreAnimation judder); frame pacing stats every 120 ticks.
+- `1037-marble-touch-latency.patch`: touch polls the IRQ every 2 ms (was 8) and the bit-banged SPI runs without per-bit delays: clearly more responsive.
 
 These need the marble ADT from `tools/mkadt_marble.py` and the cmdline `sweettouch=0 sweetkeys=0` (the sweet touch/keys drivers poke SM7150 addresses; battery is off by default; USB is `sweetusb=3` in shim/'s cmdline, UFS without `/sweet-ufs`).

@@ -1,0 +1,39 @@
+marble: lower touch latency (touch stage 8)
+
+The event loop slept 8 ms between IRQ checks, up to half a frame of
+latency before a touch was even read, and the bit-banged SPI waited 1 us
+twice per bit (~0.6 ms per report). Poll every 2 ms and drop the per-bit
+delays: each TLMM write ends with a DSB, which keeps the clock well under
+the GT9916R's 15 MHz. The IC still answers (confirm, version) and touch
+feels clearly more responsive.
+
+--- a/bsd/dev/marble_touch.c
++++ b/bsd/dev/marble_touch.c
+@@ -281,12 +281,12 @@
+ 	delay(1);
+ 	for (uint32_t i = 0; i < len; i++) {
+ 		uint8_t out = tx[i], in = 0;
++		/* no extra delays: each TLMM write ends with a DSB, which keeps the
++		 * clock well under the IC's 15 MHz (touch latency, R3d) */
+ 		for (int bit = 7; bit >= 0; bit--) {
+ 			gpio_out(BB_MOSI, (out >> bit) & 1);
+-			delay(1);
+ 			gpio_out(BB_CLK, 1);            /* the IC samples MOSI, we sample MISO */
+ 			in = (uint8_t)(in << 1 | gpio_in(BB_MISO));
+-			delay(1);
+ 			gpio_out(BB_CLK, 0);
+ 		}
+ 		if (rx) {
+@@ -1222,10 +1222,10 @@
+ 	int down[10] = { 0 }, lx[10] = { 0 }, ly[10] = { 0 };
+ 	unsigned errs = 0, logged = 0;
+ 	for (unsigned iter = 0;; iter++) {
+-		if (iter % 600 == 0) {
++		if (iter % 2500 == 0) {
+ 			printf("MARBLE TOUCH: poll %u irq %d\n", iter, gpio_in(GP_IRQ));
+ 		}
+-		msleep_(8);
++		msleep_(2);     /* was 8 ms: up to a frame of touch latency (R3d) */
+ 		if (gpio_in(GP_IRQ)) {
+ 			continue;               /* no event pending (active low) */
+ 		}
