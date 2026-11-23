@@ -535,3 +535,18 @@ R3(실제 MTLDevice)를 네 단계로 나눔:
   - 디버그: `AIR2NIR_FC_DUMP=prefix`로 특수화한 모듈을 `.ll`로 덤프
 - 우버 변형은 함수 쌍이 같아서 함수 쌍 대체 조회(`pack_by_functions`)에서는 뺌. 라벨로만 찾음
 - **결과**: backboardd 그리기 620번, **건너뜀 0**, 크래시 없음
+
+### 2026-11-23 — G5 R3c-7: 홈 화면이 GPU로 그려짐 ✅ (`build-local/logs/gpuhome-2.log`)
+- **잠금 해제**: 터치는 아직 안 됨(SE4 SPI는 GPI DMA 필요, shim-design.md). 대신 이미 있던 부팅 옵션 `sweethidtest=40`을 씀
+  - 40초마다 Home(Menu) 키를 누름. 두 번째 누름에서 홈 화면이 열림
+  - 빌드: `make -C shim xnu-gpusvc XNU_CMDLINE="<기본값> sweethidtest=40"`
+- 홈 화면에서 새로 나온 우버 변형 4개를 `cauber.py`로 추가해서 모두 10개: `PBGRA_TimgBdsoXhfn_Isrc`, `PL555_TimgXhfn_Isrc`, `PL555_Xhf`, `PBGRABadd_TimgXhf_Ialp`
+- 포맷 추가:
+  - 43 BGR5A1 → `B5G5R5A1_UNORM`. 아이콘이 쓰는 CA의 L555 타깃. 사진상 색이 맞아서 비트 순서 추정이 확인됨
+  - 23 R16Uint
+- **결과**: backboardd 그리기 1901번, 건너뜀 0, 크래시 없음
+  - 사진: 상태바, 아이콘(Photos, App Store, Settings), 독(Phone, Safari, Messages, 알림 배지), Search 알약 모두 정상
+- **남은 것**:
+  - 화면 위쪽의 흰 사각형 2개(위젯 자리로 보임). 미지원 포맷 542(465x465)일 가능성 있음, 확인 안 함
+  - "Waiting..." 아이콘은 설치 대기 앱으로 GPU 문제는 아님
+  - 터치

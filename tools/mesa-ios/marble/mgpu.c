@@ -179,10 +179,14 @@ mg_format(unsigned mtl)
    case 12: return PIPE_FORMAT_R8_SNORM;
    case 13: return PIPE_FORMAT_R8_UINT;
    case 20: return PIPE_FORMAT_R16_UNORM;
+   case 23: return PIPE_FORMAT_R16_UINT;
    case 25: return PIPE_FORMAT_R16_FLOAT;
    case 30: return PIPE_FORMAT_R8G8_UNORM;
    case 32: return PIPE_FORMAT_R8G8_SNORM;
    case 40: return PIPE_FORMAT_B5G6R5_UNORM;
+   /* Metal packed names list components from the low bits, like gallium's
+    * (40 B5G6R5 above); CA's L555 targets (home screen icons) */
+   case 43: return PIPE_FORMAT_B5G5R5A1_UNORM;
    case 53: return PIPE_FORMAT_R32_UINT;
    case 55: return PIPE_FORMAT_R32_FLOAT;
    case 60: return PIPE_FORMAT_R16G16_UNORM;
