@@ -255,14 +255,18 @@ mg_buffer_new(size_t size, void **map, uint64_t *iova)
 }
 
 static struct pipe_resource *
-import(void *ptr, size_t size, const struct pipe_resource *tmpl, unsigned stride, unsigned usage, unsigned offset)
+import(void *ptr, size_t size, const struct pipe_resource *tmpl, unsigned stride, unsigned usage, unsigned offset,
+       unsigned surface_id)
 {
    extern int marbledrm_import(void *ptr, size_t size);
+   extern int marbledrm_tag_surface(int tok, uint32_t sid);
    if (mg_open())
       return NULL;
    int tok = marbledrm_import(ptr, size);
    if (tok < 0)
       return NULL;
+   if (surface_id)
+      marbledrm_tag_surface(tok, surface_id);
    struct winsys_handle wh = { .type = WINSYS_HANDLE_TYPE_FD, .handle = (unsigned)tok, .stride = stride,
                                .offset = offset, .modifier = DRM_FORMAT_MOD_LINEAR };
    pthread_mutex_lock(&mg_mutex);
@@ -278,7 +282,7 @@ mg_buffer_import(void *ptr, size_t size, uint64_t *iova)
    struct pipe_resource t = { .target = PIPE_BUFFER, .format = PIPE_FORMAT_R8_UNORM, .width0 = size,
                               .height0 = 1, .depth0 = 1, .array_size = 1,
                               .bind = PIPE_BIND_VERTEX_BUFFER | PIPE_BIND_CONSTANT_BUFFER };
-   struct pipe_resource *r = import(ptr, size, &t, size, PIPE_HANDLE_USAGE_SHADER_WRITE, 0);
+   struct pipe_resource *r = import(ptr, size, &t, size, PIPE_HANDLE_USAGE_SHADER_WRITE, 0, 0);
    if (r)
       *iova = iova_of(r);
    return r;
@@ -329,7 +333,8 @@ mg_texture_new(unsigned mtl_format, unsigned type, unsigned w, unsigned h, unsig
 
 /* IOSurface plane (or any linear task memory) as a 2D texture */
 void *
-mg_texture_import(void *ptr, size_t size, unsigned mtl_format, unsigned w, unsigned h, unsigned stride)
+mg_texture_import(void *ptr, size_t size, unsigned mtl_format, unsigned w, unsigned h, unsigned stride,
+                  unsigned surface_id)
 {
    enum pipe_format f = mg_format(mtl_format);
    if (!f)
@@ -343,7 +348,7 @@ mg_texture_import(void *ptr, size_t size, unsigned mtl_format, unsigned w, unsig
     * check against the layout's 4 KiB-rounded size, which ran past CA's
     * tight label buffers (Settings, R3c-9) */
    size_t len = (off + size + 16383) & ~(size_t)16383;
-   void *r = import((void *)base, len, &t, stride, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE, off);
+   void *r = import((void *)base, len, &t, stride, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE, off, surface_id);
    if (!r)
       marbledrm_log("mgpu: texture import %p +%#x %ux%u stride %u (%zu bytes) failed\n", (void *)base, off, w, h,
                     stride, len);

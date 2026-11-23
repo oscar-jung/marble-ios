@@ -622,3 +622,13 @@ R3(실제 MTLDevice)를 네 단계로 나눔:
   - 남은 병목은 submit마다 큰 렌더 타깃의 캐시 청소
   - 줄이는 세 방법(합치기, 청소 건너뛰기, coherency)은 모두 글리치를 냄
   - 기본 빌드(60 Hz, 콘솔 끔, 목록 BO 청소, 지연 해제)는 글리치 없음
+- **IO-coherency 방향 시험** (`marblegpucoherent=2`: WB 매핑 + 청소 유지): 깨끗함 → **GPU는 CPU 쓰기를 snoop하지 않음**. coherency로는 청소를 없앨 수 없음
+- **IOSurface seed** (패치 1035): SweetSurface는 쓰기 unlock마다 seed를 올림. MarbleMetal → marbledrm → 커널(selector 8)로 BO에 surface ID를 붙이고, seed가 그대로면 청소 생략
+  - 11 MB 렌더 타깃은 처음 한 번만 청소됨(`gpuseed-3.log`). 글리치 없음
+- 남은 청소: Mesa의 4 MiB 힙 블록(명령 스트림, 상태)
+  - WC 매핑 시도 실패: `pmap_set_cache_attributes`는 패닉, 물리 descriptor 매핑은 실제로 WC가 안 돼서 첫 submit에서 CP 행
+  - 대신 힙 블록을 **256 KiB**로(`mesa-ios.patch`)
+- **결과** (`gpuheap-4.log`, 설정 스크롤):
+  - submit당 청소 0.14–0.2 ms(약 1.7 MB). 이전 1–1.5 ms(12–21 MB)
+  - 명령 버퍼 65/s(이전 15–22), draw당 0.068 ms, encode 9 ms, 글리치 없음
+  - 체감은 여전히 버벅임(사용자). 남은 후보: CA 렌더 스레드 CPU(초당 draw 약 5700, submit 약 1170), 가짜 vsync와 CA 프레임 페이싱

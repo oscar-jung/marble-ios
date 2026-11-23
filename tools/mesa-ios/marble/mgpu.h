@@ -28,7 +28,9 @@ void *mg_buffer_new(size_t size, void **map, uint64_t *iova);
 void *mg_buffer_import(void *ptr, size_t size, uint64_t *iova);
 void *mg_texture_new(unsigned mtl_format, unsigned type, unsigned w, unsigned h, unsigned d, unsigned layers,
                      unsigned levels, unsigned samples, int render_target);
-void *mg_texture_import(void *ptr, size_t size, unsigned mtl_format, unsigned w, unsigned h, unsigned stride);
+/* surface_id: the IOSurface ptr is in (0: none): its caches are cleaned only when its write seed moves */
+void *mg_texture_import(void *ptr, size_t size, unsigned mtl_format, unsigned w, unsigned h, unsigned stride,
+                        unsigned surface_id);
 int mg_texture_upload(void *tex, unsigned level, unsigned slice, unsigned x, unsigned y, unsigned z, unsigned w,
                       unsigned h, unsigned d, const void *bytes, unsigned stride, unsigned layer_stride);
 void mg_resource_free(void *res);

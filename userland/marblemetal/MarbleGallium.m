@@ -246,7 +246,7 @@ texture_over(MarbleTexture *t, void *ptr, size_t size, unsigned long stride)
 	}
 	/* mg_texture_import takes the pages ptr starts in and uses the offset inside them */
 	PF(PF_TEXIMPORT, t->_res = mg_texture_import(ptr, size, (unsigned)t->_format, (unsigned)t->_w, (unsigned)t->_h,
-	    (unsigned)stride));
+	    (unsigned)stride, t->_surface ? IOSurfaceGetID(t->_surface) : 0));
 	if (!t->_res) {
 		lg("MarbleTexture: import %p %lux%lu fmt %lu stride %lu failed", ptr, t->_w, t->_h, t->_format, stride);
 	}

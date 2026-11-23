@@ -1,0 +1,244 @@
+marble: clean IOSurface BOs only when their write seed moved (G5 R3d)
+
+- An imported BO can be tagged with the IOSurface it maps (selector 8,
+  from MarbleMetal through marbledrm). SweetSurface bumps a surface's seed
+  on every write unlock, i.e. every CPU write session; a submit cleans a
+  tagged BO only when the seed changed since the last clean (or the BO saw
+  CPU_PREP). CA's full-screen render targets (11 MB each) stop being
+  cleaned on every submit. marblegpuflush=2 cleans everything listed.
+- Diagnostics: the first 40 cleans of BOs of 4 MB and more are logged
+  with why (no surface, seed moved, first).
+- marblegpuwc=1 tries mapping Mesa's own BOs write-combining from their
+  physical pages; off: the mapping stayed cacheable and the CP hung on the
+  first submit. (pmap_set_cache_attributes on kmem pages panicked.)
+
+With Mesa's heap blocks at 256 KiB (mesa-ios.patch) a submit cleans about
+1.7 MB in 0.15 ms instead of 12-21 MB in 1-1.5 ms; scrolling Settings
+runs 65 command buffers/s (was 15-22), glitch-free.
+
+--- a/bsd/dev/marble_gpu.c
++++ b/bsd/dev/marble_gpu.c
+@@ -1438,6 +1438,9 @@
+ 	uint8_t fixed;
+ 	uint8_t zombie;                 /* freed while the GPU may still use it: released at free_seq */
+ 	uint8_t gpu_owned;              /* the GPU wrote it last, no CPU access since: no clean needed */
++	uint8_t surf_clean;             /* surf_seed is the seed it was last cleaned at */
++	uint8_t wc;                     /* user mapping is write-combining (own BO): never cleaned */
++	uint32_t surf_id, surf_seed;    /* IOSurface the BO imports, its write seed */
+ 	uint32_t free_seq;
+ } bos[GPU_BO_MAX];
+ static unsigned zombies;
+@@ -1488,6 +1491,29 @@
+ 		printf("MARBLE GPU: buffer objects %s\n", c == 1 ? "write-back cacheable, no cache maintenance (coherent test)" :
+ 		    c == 2 ? "write-back cacheable, still cleaned before submits (coherency direction test)" :
+ 		    "non-cacheable, cleaned around submits");
++	}
++	return c;
++}
++
++/*
++ * R3d: Mesa's own BOs (4 MB sub-allocation heaps: command streams, state)
++ * were mapped cacheable (the write-combine request in clientMemoryForType
++ * does not apply to a kernel_map descriptor), so every submit cleaned 4 MB
++ * per heap. The user client now maps them write-combining from their
++ * physical pages, as msm does; such a BO needs no cleaning. The kernel's
++ * own alias stays cacheable but is only written at allocation (cleaned).
++ * marblegpuwc=1 tries it; off by default: the mapping stayed cacheable and
++ * the CP hung on stale command streams at the first submit.
++ */
++int
++gpu_wc_bos(void)
++{
++	static int c = -1;
++	if (c < 0) {
++		int v = 0;      /* off: the WC mapping did not take, the CP read stale commands (wc-2) */
++		PE_parse_boot_argn("marblegpuwc", &v, sizeof(v));
++		c = v != 0;
++		printf("MARBLE GPU: own buffer objects %s\n", c ? "write-combining" : "cacheable");
+ 	}
+ 	return c;
+ }
+@@ -1733,6 +1759,15 @@
+ 	*handle = (unsigned)h;
+ 	*va = v;
+ 	return 0;
++}
++
++/* the user client mapped an own BO write-combining */
++void
++marble_gpu_bo_set_wc(unsigned handle)
++{
++	if (handle < nbos && bos[handle].used && bos[handle].own_mem) {
++		bos[handle].wc = 1;
++	}
+ }
+ 
+ /* user space maps the BO: from now on it is flushed around submit and wait */
+@@ -1872,6 +1907,7 @@
+ 	if (h > 0 && h < nbos && bos[h].used && bos[h].cpu && !gpu_skip_clean()) {
+ 		FlushPoC_DcacheRegion(bos[h].kva, (vm_size_t)bos[h].size);
+ 		bos[h].gpu_owned = 0;   /* CPU access (CPU_PREP): clean it on the next submit again */
++		bos[h].surf_clean = 0;
+ 	}
+ }
+ 
+@@ -1883,23 +1919,61 @@
+  * processes, CA itself): skipping them flickered and tore badly. So the
+  * skip is opt-in, marblegpuflush=3; by default every listed BO is cleaned.
+  */
++extern int sweet_surface_seed_of(uint32_t id, uint32_t *seed);
++
++/* an imported BO is an IOSurface (MarbleMetal says which): see flush_for_submit */
++void
++marble_gpu_bo_set_surface(unsigned h, uint32_t id)
++{
++	if (h > 0 && h < nbos && bos[h].used) {
++		bos[h].surf_id = id;
++		bos[h].surf_clean = 0;
++	}
++}
++
+ static void
+ flush_for_submit(const uint32_t *bo_h, unsigned nbo)
+ {
+-	static int every = -1;
+-	if (every < 0) {
++	/* marblegpuflush: 0 (default) skip IOSurfaces with an unchanged write
++	 * seed, 2 clean everything listed, 3 skip GPU-written imports (flickers) */
++	static int mode = -1;
++	if (mode < 0) {
+ 		int v = 0;
+ 		PE_parse_boot_argn("marblegpuflush", &v, sizeof(v));
+-		every = v != 3;
++		mode = v;
+ 	}
+ 	for (unsigned i = 0; i < nbo; i++) {
+ 		unsigned h = bo_h[i] & 0x7fffffffu;
+ 		if (h == 0 || h >= nbos || !bos[h].used || !bos[h].cpu) {
+ 			continue;
+ 		}
+-		if (every || !bos[h].gpu_owned) {
+-			FlushPoC_DcacheRegion(bos[h].kva, (vm_size_t)bos[h].size);
++		struct gpu_bo *b = &bos[h];
++		int clean = !b->wc;     /* write-combining pages hold no dirty lines */
++		if (!clean) {
++		} else if (mode == 3) {
++			clean = !b->gpu_owned;
++		} else if (mode == 0 && b->surf_id) {
++			/* CPU writes to a surface end with a write unlock, which bumps
++			 * its seed: same seed as at the last clean, nothing to clean */
++			uint32_t seed;
++			if (sweet_surface_seed_of(b->surf_id, &seed) == 0) {
++				clean = !b->surf_clean || seed != b->surf_seed;
++				b->surf_seed = seed;
++				b->surf_clean = 1;
++			}
++		}
++		if (clean) {
++			FlushPoC_DcacheRegion(b->kva, (vm_size_t)b->size);
+ 		}
++		/* R3d diagnostics: big BOs cleaned, and why (no surface / seed moved / first) */
++		static unsigned big_logged;
++		if (clean && b->size >= (4u << 20) && big_logged < 40) {
++			big_logged++;
++			uint32_t sd = 0;
++			int ok = b->surf_id ? sweet_surface_seed_of(b->surf_id, &sd) : -1;
++			printf("MARBLE GPU: clean big bo %u %llu KiB own %u surf %u seed %u ok %d write %u\n", h, b->size >> 10,
++			    b->own_mem, b->surf_id, sd, ok, (bo_h[i] >> 31) & 1);
++		}
+ 		/* only imported memory (IOSurfaces, CA's render targets): Mesa's own
+ 		 * BOs mix CPU-written commands with GPU-written words (fences), and
+ 		 * skipping them hung the CP at boot */
+--- a/iokit/Kernel/arm/MarbleAccelerator.cpp
++++ b/iokit/Kernel/arm/MarbleAccelerator.cpp
+@@ -69,6 +69,10 @@
+     uint32_t *seqno);
+ int marble_gpu_flush_all_mode(void);
+ void marble_gpu_flush_bo(unsigned h);
++void marble_gpu_bo_set_surface(unsigned h, uint32_t id);
++int gpu_wc_bos(void);
++void marble_gpu_bo_set_wc(unsigned handle);
++extern ppnum_t pmap_find_phys(pmap_t pmap, addr64_t va);
+ int marble_gpu_wait(uint32_t seqno, unsigned timeout_ms);
+ void marble_gpu_flush_cpu(void);
+ }
+@@ -214,8 +218,37 @@
+ 	if (r) {
+ 		return kIOReturnBadArgument;
+ 	}
+-	IOMemoryDescriptor *md = IOMemoryDescriptor::withAddressRange(kva, size, kIODirectionInOut, kernel_task);
++	IOMemoryDescriptor *md = NULL;
++	if (gpu_wc_bos()) {
++		/* R3d: describe the BO by its physical pages, so the write-combine
++		 * mode applies to the task's mapping (it does not for a kernel_map
++		 * range): Mesa's command streams then need no cache cleaning */
++		unsigned n = (unsigned)((size + PAGE_SIZE - 1) / PAGE_SIZE), m = 0;
++		IOAddressRange *r = IONew(IOAddressRange, n);
++		for (unsigned i = 0; r && i < n; i++) {
++			uint64_t pa = ptoa_64(pmap_find_phys(kernel_pmap, (addr64_t)(kva + (vm_offset_t)i * PAGE_SIZE)));
++			if (m && r[m - 1].address + r[m - 1].length == pa) {
++				r[m - 1].length += PAGE_SIZE;
++			} else {
++				r[m].address = pa;
++				r[m].length = PAGE_SIZE;
++				m++;
++			}
++		}
++		if (r) {
++			md = IOMemoryDescriptor::withAddressRanges(r, m, kIODirectionInOut | kIOMemoryTypePhysical64, NULL);
++			IODelete(r, IOAddressRange, n);
++		}
++		if (md) {
++			IOLockLock(marble_gpu_lock);
++			marble_gpu_bo_set_wc(type);
++			IOLockUnlock(marble_gpu_lock);
++		}
++	}
+ 	if (!md) {
++		md = IOMemoryDescriptor::withAddressRange(kva, size, kIODirectionInOut, kernel_task);
++	}
++	if (!md) {
+ 		return kIOReturnNoMemory;
+ 	}
+ 	*options = (*options & ~kIOMapCacheMask) | kIOMapWriteCombineCache;
+@@ -314,6 +347,14 @@
+ 		}
+ 		break;
+ 	}
++	case 8:
++		/* this imported BO is IOSurface id (scalar 1): clean it only when its write seed moves */
++		if (a->scalarInputCount < 2) {
++			ret = kIOReturnBadArgument;
++			break;
++		}
++		marble_gpu_bo_set_surface((unsigned)a->scalarInput[0], (uint32_t)a->scalarInput[1]);
++		break;
+ 	case 7:
+ 		/* CPU access to one BO (DRM_MSM_GEM_CPU_PREP): drop its stale lines */
+ 		if (a->scalarInputCount < 1) {
+--- a/iokit/Kernel/arm/SweetSurface.cpp
++++ b/iokit/Kernel/arm/SweetSurface.cpp
+@@ -183,6 +183,23 @@
+ 	return s;
+ }
+ 
++/*
++ * The surface's write seed (bumped by every write unlock, i.e. every CPU
++ * write session): the GPU service cleans an imported surface's caches only
++ * when it changed (R3d). 0 on success.
++ */
++extern "C" int
++sweet_surface_seed_of(uint32_t id, uint32_t *seed)
++{
++	SweetSurface *s = sweet_surface_copy(id);
++	if (s == NULL) {
++		return -1;
++	}
++	*seed = *sweet_surface_seed(s);
++	s->release();
++	return 0;
++}
++
+ /* The table lock; the framebuffer may publish a surface before the root starts. */
+ static void
+ sweet_surface_init_lock(void)

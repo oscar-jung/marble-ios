@@ -164,3 +164,18 @@ index f18294c..e8b3cfd 100644
        return false;
  
     /* On the kernel side, with 32K ringbuffer, we have an upper limit of 2k
+diff --git a/src/freedreno/drm/freedreno_priv.h b/src/freedreno/drm/freedreno_priv.h
+index 3a243b6..0032e13 100644
+--- a/src/freedreno/drm/freedreno_priv.h
++++ b/src/freedreno/drm/freedreno_priv.h
+@@ -121,7 +121,9 @@ struct fd_bo_cache {
+  * and SMMU support, 2MB is that overlap.  (Well, 4kb is as well, but
+  * too small to be practical ;-))
+  */
+-#define FD_BO_HEAP_BLOCK_SIZE (4 * 1024 * 1024)
++/* marble: every submit cleans the CPU caches of the heap blocks it uses (the
++ * GPU does not snoop them, R3d): 256 KiB blocks instead of 4 MiB */
++#define FD_BO_HEAP_BLOCK_SIZE (256 * 1024)
+ 
+ /* Zero is an invalid handle, use it to indicate buffers that have been sub-
+  * allocated from a larger backing heap block buffer.

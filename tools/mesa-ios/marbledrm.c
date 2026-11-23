@@ -450,6 +450,19 @@ marbledrm_import(void *ptr, size_t size)
    return r;
 }
 
+/* the import (token) is IOSurface sid: the kernel cleans it only when its write seed moves (R3d) */
+int marbledrm_tag_surface(int tok, uint32_t sid);
+
+int
+marbledrm_tag_surface(int tok, uint32_t sid)
+{
+   unsigned h = (unsigned)(tok - TOKEN_BASE);
+   if (tok < TOKEN_BASE || !valid(h) || !sid)
+      return -1;
+   uint64_t in[2] = { bo[h].khandle, sid };
+   return IOConnectCallScalarMethod(conn, 8, in, 2, NULL, NULL) == KERN_SUCCESS ? 0 : -1;
+}
+
 int
 marbledrm_import_size(int fd)
 {
