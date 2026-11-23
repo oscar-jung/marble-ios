@@ -1,0 +1,131 @@
+marble: vsync on fixed deadlines; frame pacing stats (G5 R3d)
+
+The vsync handler copied the latest frame into the panel (2-4 ms) and only
+then asked for the next tick 16.667 ms later, so ticks came every 19-22 ms
+(fbpace-1). CoreAnimation paces its frames off them and juddered: swap
+gaps mixed 17 and 34 ms and a fifth of the frames were replaced before
+the panel showed them. Ticks are now scheduled at the previous deadline +
+16.667 ms (wakeAtTime); a late handler skips missed deadlines. Max tick
+17.7 ms (fbpace-2); scrolling is much smoother.
+
+Every 120 ticks the driver logs swaps, swaps that replaced an unshown
+frame, panel copies, the swap spacing (<=17/<=34/<=50/>50 ms, max) and
+the longest tick.
+
+--- a/iokit/Kernel/arm/SweetFramebuffer.cpp
++++ b/iokit/Kernel/arm/SweetFramebuffer.cpp
+@@ -115,6 +115,8 @@
+ 	uint8_t       fPending[SWEET_FB_SWAP_REC_SIZE];     /* latest swap, not yet shown */
+ 	bool          fDirty;
+ 	uint32_t      fFlushTicks;    /* vsync ticks between panel copies */
++	uint64_t      fNextVsync;     /* absolute time of the next tick (R3d pacing) */
++	void          scheduleVsync(IOTimerEventSource *sender);
+ 	bool          fPowerOff;      /* RequestPowerChange(0) */
+ 	uint32_t      fFadeStep;      /* fade-out steps done while off */
+ 
+@@ -205,6 +207,26 @@
+ 	IOLog("SWEET FB: AppleCLCD %ux%u stride %u at 0x%llx, default surface %u, presented as %ux%u\n",
+ 	    fWidth, fHeight, fRowBytes, fPhys, fSurface->id, fLogicalW, fLogicalH);
+ 	return true;
++}
++
++/*
++ * R3d frame pacing, logged every 120 vsync ticks: swaps (frames CA hands
++ * over) and their spacing, swaps that replaced a frame the panel never
++ * showed, panel copies, and how evenly the vsync timer fires.
++ */
++static struct {
++	uint64_t last_swap, last_tick;
++	uint32_t swaps, replaced, presents, ticks;
++	uint32_t gap[4];                /* swap spacing: <=17, <=34, <=50, >50 ms */
++	uint64_t max_gap_us, max_tick_us;
++} pace;
++
++static uint64_t
++pace_us(uint64_t abs)
++{
++	uint64_t ns;
++	absolutetime_to_nanoseconds(abs, &ns);
++	return ns / 1000;
+ }
+ 
+ void
+@@ -240,10 +262,27 @@
+ 				}
+ 			}
+ 		}
+-		sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++		fb->scheduleVsync(sender);
+ 		return;
+ 	}
+ 	bool flush = fb->fDirty && (count % fb->fFlushTicks) == 0;
++	if (pace.last_tick) {
++		uint64_t us = pace_us(now - pace.last_tick);
++		pace.max_tick_us = us > pace.max_tick_us ? us : pace.max_tick_us;
++	}
++	pace.last_tick = now;
++	pace.presents += flush;
++	if (++pace.ticks == 120) {
++		if (pace.swaps) {
++			IOLog("SWEET FB: pace 120 ticks: %u swaps (%u replaced unseen), %u presents; swap gaps <=17ms %u, <=34 %u, "
++			    "<=50 %u, >50 %u, max %llu ms; max tick %llu us\n", pace.swaps, pace.replaced, pace.presents,
++			    pace.gap[0], pace.gap[1], pace.gap[2], pace.gap[3], pace.max_gap_us / 1000, pace.max_tick_us);
++		}
++		uint64_t ls = pace.last_swap, lt = pace.last_tick;
++		bzero(&pace, sizeof(pace));
++		pace.last_swap = ls;
++		pace.last_tick = lt;
++	}
+ 	uint8_t *rec = NULL;
+ 	if (flush) {
+ 		rec = (uint8_t *)IOMallocData(SWEET_FB_SWAP_REC_SIZE);
+@@ -271,7 +310,28 @@
+ 		}
+ 		IOFreeData(rec, SWEET_FB_SWAP_REC_SIZE);
+ 	}
+-	sender->setTimeoutUS(SWEET_FB_VSYNC_US);
++	fb->scheduleVsync(sender);
++}
++
++/*
++ * Next tick at the previous deadline + 16.667 ms, not 16.667 ms after this
++ * handler (which also copies a frame into the panel, 2-4 ms): ticks came
++ * every 19-22 ms and CoreAnimation, which paces frames off them, juddered
++ * (R3d). A late handler skips the missed deadlines instead of bunching.
++ */
++void
++AppleCLCD::scheduleVsync(IOTimerEventSource *sender)
++{
++	uint64_t period, now = mach_absolute_time();
++	nanoseconds_to_absolutetime((uint64_t)SWEET_FB_VSYNC_US * 1000, &period);
++	if (fNextVsync == 0) {
++		fNextVsync = now;
++	}
++	fNextVsync += period;
++	if (fNextVsync <= now) {
++		fNextVsync = now + period - (now - fNextVsync) % period;
++	}
++	sender->wakeAtTime(fNextVsync);
+ }
+ 
+ void
+@@ -316,6 +376,19 @@
+ {
+ 	IOLockLock(fLock);
+ 	memcpy(fPending, rec, SWEET_FB_SWAP_REC_SIZE);
++	uint64_t now = mach_absolute_time();
++	if (fDirty) {
++		pace.replaced++;        /* the previous frame never reached the panel */
++	}
++	if (pace.last_swap) {
++		uint64_t us = pace_us(now - pace.last_swap);
++		pace.gap[us <= 17000 ? 0 : us <= 34000 ? 1 : us <= 50000 ? 2 : 3]++;
++		if (us > pace.max_gap_us && us < 1000000) {
++			pace.max_gap_us = us;   /* gaps over 1 s are idle, not stutter */
++		}
++	}
++	pace.last_swap = now;
++	pace.swaps++;
+ 	fDirty = true;
+ 	IOLockUnlock(fLock);
+ 	if ((++sweet_fb_swap_count % 1000) == 0) {
