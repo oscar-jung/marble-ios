@@ -850,6 +850,15 @@ new_function(NSString *name, NSString *specialized)
 }
 @end
 
+#ifdef MARBLE_MERGE
+/* diagnostic build: Mesa merges deferred submits (mgpu.c MG_MERGE_SUBMITS) */
+__attribute__((constructor)) static void
+marble_merge(void)
+{
+	setenv("MG_MERGE_SUBMITS", "1", 1);
+}
+#endif
+
 #ifdef MARBLE_SYSMEM
 /* diagnostic build: freedreno renders straight to memory, no GMEM tiles */
 __attribute__((constructor)) static void

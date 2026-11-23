@@ -600,3 +600,7 @@ R3(실제 MTLDevice)를 네 단계로 나눔:
 - 다음:
   - submit 하나의 비용 1.8 ms 줄이기(큰 렌더 타깃 BO의 캐시 청소가 유력)
   - 합친 submit이 a7xx를 멈추게 하는 원인 찾기
+- **합치기 2차 시도** (패치 1032, `gpuperf-merge-wfi.log`): 커널이 한 submit 안의 IB 사이마다 `CP_WAIT_FOR_IDLE`
+  - GPU 행은 사라짐. 명령 버퍼 처리량은 2–3배(37–52/s)
+  - 그러나 화면이 멈칫하고 깜빡임(사용자 확인). 타임아웃은 없음 → 동기화/순서 문제로 추정. CPU나 화면 복사가 GPU가 끝나기 전 버퍼를 읽는 것 등. 확인 안 함
+  - 합치기는 계속 `MG_MERGE_SUBMITS=1`일 때만. 진단 빌드: `EXTRA_CFLAGS=-DMARBLE_MERGE`

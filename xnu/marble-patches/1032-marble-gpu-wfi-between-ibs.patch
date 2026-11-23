@@ -1,0 +1,35 @@
+marble: wait for idle between the IBs of one submit (G5 R3d)
+
+Mesa can merge several batches into one submit (MG_MERGE_SUBMITS=1). The
+ring ran their IBs back to back, where separate submits had a
+CP_WAIT_FOR_IDLE between them, and the merged submits hung the GPU.
+With a wait after every IB but the last, merged submits no longer hang
+(gpuperf-merge-wfi) but the screen still flickers and freezes, so merging
+stays off by default.
+
+--- a/bsd/dev/marble_gpu.c
++++ b/bsd/dev/marble_gpu.c
+@@ -1804,8 +1804,8 @@
+ 	if (!gpu_ready || n == 0 || n > 256) {
+ 		return -1;
+ 	}
+-	/* room in the ring: 4 dwords per IB + wait-for-idle + fence write */
+-	uint32_t need = 4 * n + 1 + 4 + 8;
++	/* room in the ring: 4 dwords per IB + a wait-for-idle after each + fence write */
++	uint32_t need = 5 * n + 1 + 4 + 8;
+ 	for (int t = 0; t < 100000; t++) {
+ 		uint32_t rptr = gpu_rd(R_CP_RB_RPTR);
+ 		if (((rptr + RING_DW - ring_w - 1) % RING_DW) >= need) {
+@@ -1825,6 +1825,12 @@
+ 		ring_out((uint32_t)ib_va[i]);
+ 		ring_out((uint32_t)(ib_va[i] >> 32));
+ 		ring_out(ib_dw[i]);
++		/* R3d: Mesa merges several batches into one submit; one batch's
++		 * IBs must finish before the next batch's start, as they did when
++		 * every batch was its own submit (merged submits hung the GPU) */
++		if (i + 1 < n) {
++			ring_pkt7(CP_WAIT_FOR_IDLE, 0);
++		}
+ 	}
+ 	ring_pkt7(CP_WAIT_FOR_IDLE, 0);
+ 	ring_pkt7(CP_MEM_WRITE, 3);
