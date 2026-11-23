@@ -187,6 +187,9 @@ md_int(LLVMValueRef v)
    return v && LLVMIsAConstantInt(v) ? LLVMConstIntGetSExtValue(v) : -1;
 }
 
+static bool fc_live(LLVMValueRef pred);
+#define NULL_TEXTURE 0xffff /* air.get_null_texture_*: not bound */
+
 /* index of string key in a metadata node, -1 if absent */
 static int
 md_find(LLVMValueRef n, const char *key)
@@ -551,6 +554,8 @@ sample(struct ctx *c, LLVMValueRef call, unsigned dim, LLVMTypeRef ret_vec)
    struct val *smp = get(c, LLVMGetOperand(call, 1));
    if (tex->ptr != PTR_TEXTURE || smp->ptr != PTR_SAMPLER)
       fail_value("sample: texture/sampler not resolved", call);
+   if (tex->index == NULL_TEXTURE)
+      return nir_imm_zero(b, type_comps(ret_vec), type_bits(LLVMGetElementType(ret_vec)));
    nir_def *coord = get_def(c, LLVMGetOperand(call, 2));
    /* (tex, smp, coord, i1, offset, i1, float, float, i32) */
    LLVMValueRef offset = LLVMGetOperand(call, 4);
@@ -694,6 +699,13 @@ call(struct ctx *c, LLVMValueRef inst)
       air_type(tok[0], &df, &ds);
       air_type(tok[2], &sf, &ss);
       return val_def(c, convert(b, a[0], df, ds, type_bits(rt), sf, ss));
+   }
+   if (!strncmp(op, "get_null_texture", 16)) {
+      /* a texture argument this specialization does not have: reads give 0 */
+      struct val *v = val_new(c);
+      v->ptr = PTR_TEXTURE;
+      v->index = NULL_TEXTURE;
+      return v;
    }
    if (OP("min") || OP("max")) {
       bool sgn = types && types[0] == 's';
@@ -1011,6 +1023,13 @@ setup_args(struct ctx *c)
       LLVMValueRef a = md_op(args_md, i);
       unsigned argno = md_int(md_op(a, 0));
       const char *kind = md_str(md_op(a, 1));
+      unsigned k = 0; /* function-constant predicated: {argno, "air.function_constant", !pred, kind, ...} */
+      if (kind && !strcmp(kind, "air.function_constant")) {
+         if (!fc_live(md_op(a, 2)))
+            continue;
+         k = 2;
+         kind = md_str(md_op(a, 3));
+      }
       if (argno >= nparams)
          fail("bad arg index");
       LLVMValueRef p = LLVMGetParam(c->fn, argno);
@@ -1050,7 +1069,7 @@ setup_args(struct ctx *c)
       } else if (!strcmp(kind, "air.point_coord")) {
          v->def = load_input(c, "pntc", VARYING_SLOT_PNTC, t, INTERP_MODE_NONE);
       } else if (!strcmp(kind, "air.fragment_input")) {
-         const char *name = md_str(md_op(a, 2));
+         const char *name = md_str(md_op(a, 2 + k));
          enum glsl_interp_mode im = INTERP_MODE_SMOOTH;
          if (md_find(a, "air.no_perspective") >= 0)
             im = INTERP_MODE_NOPERSPECTIVE;
@@ -1063,7 +1082,7 @@ setup_args(struct ctx *c)
          /* framebuffer fetch: read the output variable at entry; ir3 turns
           * the load_output into a bindless read of the render target
           * (descriptor set FB_READ_SET, slot FB_READ_SLOT + rt). */
-         unsigned rt = md_int(md_op(a, 2));
+         unsigned rt = md_int(md_op(a, 2 + k));
          nir_variable *ov = NULL;
          nir_foreach_shader_out_variable(o, c->s)
             if (o->data.location == FRAG_RESULT_DATA0 + rt)
@@ -1093,6 +1112,15 @@ setup_outputs(struct ctx *c)
    for (unsigned i = 0; i < c->nout; i++) {
       LLVMValueRef o = md_op(outs, i);
       const char *kind = md_str(md_op(o, 0));
+      unsigned k = 0;
+      if (kind && !strcmp(kind, "air.function_constant")) {
+         if (!fc_live(md_op(o, 1))) {
+            c->out_var[i] = NULL; /* not an output of this specialization */
+            continue;
+         }
+         k = 2;
+         kind = md_str(md_op(o, 2));
+      }
       LLVMTypeRef t = is_struct ? LLVMStructGetTypeAtIndex(rt, i) : rt;
       unsigned n = type_comps(t);
       const struct glsl_type *gt = glsl_vector_type(type_is_float(t) ? GLSL_TYPE_FLOAT : GLSL_TYPE_UINT, n);
@@ -1104,12 +1132,12 @@ setup_outputs(struct ctx *c)
          v = nir_variable_create(c->s, nir_var_shader_out, gt, "psiz");
          v->data.location = VARYING_SLOT_PSIZ;
       } else if (!strcmp(kind, "air.vertex_output")) {
-         const char *name = md_str(md_op(o, 1));
+         const char *name = md_str(md_op(o, 1 + k));
          v = nir_variable_create(c->s, nir_var_shader_out, gt, name);
          v->data.location = varying_slot(c, name, true);
       } else if (!strcmp(kind, "air.render_target")) {
          v = nir_variable_create(c->s, nir_var_shader_out, gt, "color");
-         v->data.location = FRAG_RESULT_DATA0 + md_int(md_op(o, 1));
+         v->data.location = FRAG_RESULT_DATA0 + md_int(md_op(o, 1 + k));
       } else {
          fail("unhandled output kind %s", kind);
       }
@@ -1126,6 +1154,8 @@ emit_return(struct ctx *c, LLVMValueRef inst)
       return;
    struct val *r = get(c, LLVMGetOperand(inst, 0));
    for (unsigned i = 0; i < c->nout; i++) {
+      if (!c->out_var[i])
+         continue;
       struct val *e = r->nelems ? r->elems[i] : r;
       nir_def *d = e->def;
       if (!d)
@@ -1314,6 +1344,162 @@ entry_md(LLVMModuleRef m, const char *kind)
    return NULL;
 }
 
+/* ---- function constants (R3c-6) -------------------------------------
+ * CA's uber shaders (fixed_*_lph_*) are specialized at run time with
+ * MTLFunctionConstantValues. $AIR2NIR_FC names a file of "name v0 [v1 ..]"
+ * lines (what the device logged); each @_Z<n><name>.MTL_FC_INIT_<i>_<t>
+ * global gets that value, air.is_function_constant_defined folds, and
+ * globalopt runs the static initializer that computes the
+ * __metal_implicit_fc_pred_N globals gating arguments and outputs.
+ */
+struct fc_value {
+   char name[64];
+   unsigned n;
+   int64_t v[4];
+};
+static struct fc_value fc_values[128];
+static unsigned fc_count;
+static bool fc_loaded;
+
+static const struct fc_value *
+fc_lookup(const char *name)
+{
+   for (unsigned i = 0; i < fc_count; i++)
+      if (!strcmp(fc_values[i].name, name))
+         return &fc_values[i];
+   return NULL;
+}
+
+static void
+fc_load(void)
+{
+   const char *path = getenv("AIR2NIR_FC");
+   fc_loaded = path != NULL;
+   if (!path)
+      return;
+   FILE *f = fopen(path, "r");
+   if (!f)
+      fail("%s: cannot open", path);
+   char line[256];
+   while (fgets(line, sizeof(line), f) && fc_count < ARRAY_SIZE(fc_values)) {
+      struct fc_value *fv = &fc_values[fc_count];
+      char *tok = strtok(line, " \t\n");
+      if (!tok || tok[0] == '#')
+         continue;
+      snprintf(fv->name, sizeof(fv->name), "%s", tok);
+      while ((tok = strtok(NULL, " \t\n")) && fv->n < 4)
+         fv->v[fv->n++] = strtoll(tok, NULL, 0);
+      fc_count++;
+   }
+   fclose(f);
+}
+
+/* "_Z17fc_blend_function.MTL_FC_INIT_30_h" -> "fc_blend_function" */
+static bool
+fc_global_name(const char *g, char *out, size_t size)
+{
+   if (strncmp(g, "_Z", 2) || !strstr(g, ".MTL_FC_INIT_"))
+      return false;
+   char *end;
+   unsigned long len = strtoul(g + 2, &end, 10);
+   if (!len || len >= size)
+      return false;
+   memcpy(out, end, len);
+   out[len] = 0;
+   return true;
+}
+
+static LLVMValueRef
+fc_constant(LLVMTypeRef t, const struct fc_value *fv)
+{
+   if (LLVMGetTypeKind(t) == LLVMVectorTypeKind) {
+      unsigned n = LLVMGetVectorSize(t);
+      LLVMValueRef e[8];
+      for (unsigned i = 0; i < n && i < 8; i++)
+         e[i] = LLVMConstInt(LLVMGetElementType(t), i < fv->n ? fv->v[i] : 0, false);
+      return LLVMConstVector(e, n);
+   }
+   return LLVMConstInt(t, fv->n ? fv->v[0] : 0, false);
+}
+
+static void
+specialize_module(LLVMModuleRef m)
+{
+   fc_load();
+   if (!fc_loaded)
+      return;
+   LLVMContextRef ctx = LLVMGetModuleContext(m);
+   for (LLVMValueRef g = LLVMGetFirstGlobal(m); g; g = LLVMGetNextGlobal(g)) {
+      size_t len;
+      char name[64];
+      if (!fc_global_name(LLVMGetValueName2(g, &len), name, sizeof(name)))
+         continue;
+      /* a constant CA did not set reads as 0 (and is_function_constant_defined
+       * says false): leaving it undef stops globalopt evaluating the static
+       * initializer, and the derived globals stay at 0 */
+      static const struct fc_value zero;
+      const struct fc_value *fv = fc_lookup(name);
+      LLVMSetInitializer(g, fc_constant(LLVMGlobalGetValueType(g), fv ? fv : &zero));
+      LLVMSetExternallyInitialized(g, false);
+      LLVMSetGlobalConstant(g, true);
+   }
+   LLVMValueRef def = LLVMGetNamedFunction(m, "air.is_function_constant_defined");
+   while (def && LLVMGetFirstUse(def)) {
+      LLVMValueRef call = LLVMGetUser(LLVMGetFirstUse(def));
+      LLVMValueRef g = LLVMGetOperand(call, 0);
+      size_t len;
+      char name[64];
+      bool defined = fc_global_name(LLVMGetValueName2(LLVMIsAConstantExpr(g) ? LLVMGetOperand(g, 0) : g, &len), name,
+                                    sizeof(name)) && fc_lookup(name);
+      LLVMReplaceAllUsesWith(call, LLVMConstInt(LLVMInt1TypeInContext(ctx), defined, false));
+      LLVMInstructionEraseFromParent(call);
+   }
+   /* air.normalize_function_constant_predicate(x) = (x != 0): globalopt does
+    * not evaluate a constructor that calls an unknown function */
+   LLVMBuilderRef bld = LLVMCreateBuilderInContext(ctx);
+   for (LLVMValueRef f = LLVMGetFirstFunction(m); f; f = LLVMGetNextFunction(f)) {
+      size_t len;
+      if (strncmp(LLVMGetValueName2(f, &len), "air.normalize_function_constant_predicate", 41))
+         continue;
+      while (LLVMGetFirstUse(f)) {
+         LLVMValueRef call = LLVMGetUser(LLVMGetFirstUse(f));
+         LLVMValueRef x = LLVMGetOperand(call, 0);
+         LLVMPositionBuilderBefore(bld, call);
+         LLVMValueRef ne = LLVMBuildICmp(bld, LLVMIntNE, x, LLVMConstNull(LLVMTypeOf(x)), "");
+         LLVMReplaceAllUsesWith(call, LLVMBuildZExt(bld, ne, LLVMTypeOf(call), ""));
+         LLVMInstructionEraseFromParent(call);
+      }
+   }
+   LLVMDisposeBuilder(bld);
+   LLVMPassBuilderOptionsRef o = LLVMCreatePassBuilderOptions();
+   LLVMErrorRef e = LLVMRunPasses(m, "function(instcombine),globalopt,ipsccp,function(instcombine,simplifycfg,dce)", NULL, o);
+   if (e)
+      fail("LLVM specialization passes: %s", LLVMGetErrorMessage(e));
+   LLVMDisposePassBuilderOptions(o);
+   const char *dump = getenv("AIR2NIR_FC_DUMP");
+   if (dump) {
+      static unsigned n;
+      char path[512], *err = NULL;
+      snprintf(path, sizeof(path), "%s.%u.ll", dump, n++);
+      if (LLVMPrintModuleToFile(m, path, &err))
+         fprintf(stderr, "air2nir: %s: %s\n", path, err);
+   }
+}
+
+/* {ptr @__metal_implicit_fc_pred_N, !"bool", !"name"}: false only when the
+ * specialization made the predicate a constant 0 */
+static bool
+fc_live(LLVMValueRef pred)
+{
+   LLVMValueRef g = pred ? md_op(pred, 0) : NULL;
+   if (!g || !LLVMIsAGlobalVariable(g))
+      return true;
+   LLVMValueRef init = LLVMGetInitializer(g);
+   if (!fc_loaded || !init || !LLVMIsAConstantInt(init))
+      return true;
+   return LLVMConstIntGetZExtValue(init) != 0;
+}
+
 static void
 optimize_module(LLVMModuleRef m, LLVMValueRef entry)
 {
@@ -1346,6 +1532,7 @@ air_translate(const char *path, mesa_shader_stage stage, const nir_shader_compil
    if (!c.md)
       fail("%s: no %s function", path, stage == MESA_SHADER_VERTEX ? "vertex" : "fragment");
    c.fn = md_op(c.md, 0);
+   specialize_module(c.mod);
    optimize_module(c.mod, c.fn);
    c.td = LLVMGetModuleDataLayout(c.mod);
    c.vary = vary;

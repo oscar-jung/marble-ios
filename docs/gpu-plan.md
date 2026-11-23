@@ -513,4 +513,25 @@ R3(실제 MTLDevice)를 네 단계로 나눔:
   - backboardd 크래시 없음. 그리기 245번, 건너뜀 34번(전부 파이프라인 없음)
   - 화면 왼쪽의 `exec …` 글자는 커널 콘솔이 프레임버퍼에 찍은 것(GPU 문제 아님)
   - 손전등 버튼이 안 보임. 빠진 파이프라인(`TcmaLln`, `Tc4p`, `TcimBdso`, `Tmap`) 중 하나로 추정, 확인 안 함
-- **남은 것**: 빠진 파이프라인 4개, barrier만으로 GMEM framebuffer fetch가 고쳐지는지 시험(sysmem 우회를 걷어낼 수 있는지), constexpr 샘플러 해석
+- **남은 것**: barrier만으로 GMEM framebuffer fetch가 고쳐지는지 시험(sysmem 우회를 걷어낼 수 있는지), constexpr 샘플러 해석
+
+### 2026-11-23 — G5 R3c-6: CA 우버 셰이더 변형 = 함수 상수 특수화 ✅ (`build-local/logs/gpuuber-3.log`)
+- 빠진 파이프라인 6개(`PBGRA{,Bsov,Bdot}_TcmaLlnXhf`, `PBGRA_Tc4pXhf_Isrc`, `PBGRA_TcimBdsoXhf_Icir`, `PBGRA_TmapXhf_Idst_Isr1Clm`)는 pipelinelib에 미리 컴파일된 변형이 없음
+  - CA가 런타임에 우버 셰이더 `fixed_vert_lph_spc` + `fixed_frag_lph_cph`(QuartzCore `default.metallib`, `ogl_metal_uber.metal`)를 `MTLFunctionConstantValues`로 특수화해서 만듦
+- **기기**: `-newFunctionWithDescriptor:`가 `fixed_*` 함수의 상수를 받아 둠
+  - getter가 없어서 `-description`("name: X; type: T; value: (v)")을 파싱함
+  - 팩에 없는 파이프라인이면 `UBER <label> V|F <offset> name=v ..`를 100자 조각으로 로그에 남김
+  - 160자 조각은 USB 로그의 256바이트 경계에서 바이트를 잃었음
+- **호스트** `tools/cauber.py PACKDIR LOG..`: 조각을 다시 맞춰서 검증함(조각 길이, `fc_name=int` 형식, 줄바꿈이 빠져 붙은 줄도 분리)
+  - air2ir3를 `AIR2NIR_FC=constants.fc`로 실행 → 팩에 `<label key>` 이름으로 추가(`constants` 필드 포함)
+  - capack.py를 다시 돌리면 그 뒤에 다시 실행해야 함
+- **air2nir 함수 상수**:
+  - `@_Z<n><name>.MTL_FC_INIT_<i>_<t>` 전역에 값을 넣음. CA가 안 준 상수는 0
+  - `air.is_function_constant_defined`는 상수로 접음
+  - `air.normalize_function_constant_predicate(x)`는 `x != 0`으로 바꿈. 이게 남아 있으면 globalopt가 static initializer를 평가하지 못함
+  - 그 뒤 `globalopt,ipsccp,instcombine,simplifycfg` → `__metal_implicit_fc_pred_N`이 상수가 됨
+  - 술어가 0인 인자와 출력(`air.function_constant` 메타데이터)은 건너뜀
+  - `air.get_null_texture_*`는 묶이지 않은 텍스처로 처리: 샘플하면 0
+  - 디버그: `AIR2NIR_FC_DUMP=prefix`로 특수화한 모듈을 `.ll`로 덤프
+- 우버 변형은 함수 쌍이 같아서 함수 쌍 대체 조회(`pack_by_functions`)에서는 뺌. 라벨로만 찾음
+- **결과**: backboardd 그리기 620번, **건너뜀 0**, 크래시 없음

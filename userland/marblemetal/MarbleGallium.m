@@ -528,7 +528,8 @@ pack_load(void)
 				pack_by_key[key] = name;
 			}
 			NSArray *f = pack[name][@"functions"];
-			if (f.count == 2) {
+			/* uber variants (tools/cauber.py) share their function pair: by label only */
+			if (f.count == 2 && !pack[name][@"constants"]) {
 				pack_by_functions[[NSString stringWithFormat:@"%@ %@", f[0], f[1]]] = name;
 				[pack_vertex addObject:f[0]];
 			}
@@ -700,6 +701,18 @@ new_pipeline(MTLRenderPipelineDescriptor *d)
 	}
 	if (name) {
 		pipeline_fill(p, name, d);
+	}
+	if (!name) {
+		/* uber shader variants: what the host needs to build them (tools/cauber.py) */
+		const char *st[2] = { "V", "F" };
+		id fns[2] = { d.vertexFunction, d.fragmentFunction };
+		for (int i = 0; i < 2; i++) {
+			NSString *fc = fns[i] ? objc_getAssociatedObject(fns[i], &fc_key) : nil;
+			for (NSUInteger o = 0; fc && o < fc.length; o += 100) {
+				lg("UBER %s %s %lu %s", d.label.UTF8String ?: "-", st[i], (unsigned long)o,
+				    [fc substringWithRange:NSMakeRange(o, MIN(100, fc.length - o))].UTF8String);
+			}
+		}
 	}
 	lg("pipeline %s: label %s, vertex %s, fragment %s, color0 %lu -> %s%s%s", name ? "found" : "NOT IN PACK",
 	    d.label.UTF8String ?: "-", vn.UTF8String ?: "-", fn.UTF8String ?: "-", p->_formats[0],

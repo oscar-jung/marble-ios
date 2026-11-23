@@ -22,6 +22,7 @@
  */
 #import <Foundation/Foundation.h>
 #import <objc/runtime.h>
+#import <objc/message.h>
 #import <Metal/Metal.h>
 #import <IOSurface/IOSurfaceRef.h>
 #include <stdarg.h>
@@ -399,9 +400,36 @@ static id new_named_pipeline(NSString *name);
 	return probe_new("MTLFunction");
 }
 #ifdef MARBLE_MESA
+/* R3c-6: CA specializes its uber shaders (fixed_*) with MTLFunctionConstantValues;
+ * the host builds those variants (tools/cauber.py) from what is logged here.
+ * The values have no public getter: parse -description ("name: X; type: T;
+ * value: (v, ..)") into "X=v,.. " and keep it on the function. */
+static char fc_key;
+
+static NSString *
+constants_of(id cv)
+{
+	static NSRegularExpression *re;
+	if (!re) {
+		re = [[NSRegularExpression alloc] initWithPattern:@"name: (\\w+); type: \\w+; value: \\(([^)]*)\\)"
+		                                          options:0 error:NULL];
+	}
+	NSString *d = [cv description];
+	NSMutableString *out = [NSMutableString string];
+	for (NSTextCheckingResult *m in [re matchesInString:d options:0 range:NSMakeRange(0, d.length)]) {
+		NSString *v = [[d substringWithRange:[m rangeAtIndex:2]] stringByReplacingOccurrencesOfString:@" " withString:@""];
+		[out appendFormat:@"%@=%@ ", [d substringWithRange:[m rangeAtIndex:1]], v];
+	}
+	return out;
+}
+
 - (id)newFunctionWithDescriptor:(MTLFunctionDescriptor *)d error:(NSError **)e
 {
-	return new_function(d.name, d.specializedName);
+	id f = new_function(d.name, d.specializedName);
+	if (f && d.constantValues && [d.name hasPrefix:@"fixed_"]) {
+		objc_setAssociatedObject(f, &fc_key, constants_of(d.constantValues), OBJC_ASSOCIATION_RETAIN);
+	}
+	return f;
 }
 #endif
 - (NSArray *)functionNames
