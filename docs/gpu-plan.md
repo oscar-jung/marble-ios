@@ -559,3 +559,14 @@ R3(실제 MTLDevice)를 네 단계로 나눔:
   - `bytesPerRow`는 0으로 나옴 → 지금 경로는 "linear plane 없음"으로 건너뜀
 - 같이 빠진 것: `Tipc` 파이프라인(`PBGRA/Pb3a8/Pw30rXm_TipcA2Xhf_Isrc`). air2ir3가 텍스처 쓰기에서 실패해 팩에 없음
 - 고치려면: 2평면 텍스처(평면별 view) + `Tipc` 셰이더 번역(air.write_texture 지원). 아직 안 함
+
+### 2026-11-23 — G5 R3c-9: 설정 앱이 GPU로 그려짐, 글자 텍스처 import 수정 ✅ (`build-local/logs/gpuapp-6..7.log`)
+- 터치로 설정 앱을 열어 봄: 화면 구성, 아이콘, 토글은 정상. 메뉴 이름이 검은 막대이거나 비어 있었음
+- 원인: 메뉴 이름 글자는 A8 텍스처. CA가 꽉 맞춘 버퍼(16–64 KiB)의 **+0x100**에 둠
+  - fd6 `layout_resource_for_handle`은 `layout.size`(오프셋 + 4 KiB로 올린 slice 크기)가 BO보다 크면 거부함
+  - 그래서 버퍼 바로 뒤 페이지가 매핑돼 있는지에 따라 됐다 안 됐다 했음(`kIOReturnVMError`)
+- 고침: `mesa-ios.patch`에서 선형 단일 레벨/레이어 텍스처는 `오프셋 + pitch×(h−1) + 행 길이`만 BO 안에 들어가면 받아들이게 함
+  - `mg_texture_import`는 실제 쓰는 길이로만 붙임. 4 KiB 패딩을 더해 붙이면 잠금화면 아틀라스가 매핑 안 된 페이지에 걸려 실패했음
+- 설정 앱에서 새로 나온 우버 변형 2개(`PBGRABsov_TmuaXhf_IsrcCcl_Isrg`, `PBGRABadd_TcimXhf_Ialp`)를 `cauber.py`로 추가. 모두 12개
+- **결과**: 메뉴 이름이 스크롤해도 모두 정상(사용자 확인). 그리기 16150번까지 건너뜀 0
+- 남은 것: Wi-Fi 값 자리의 검은 사각형(아마 활동 표시기). 작은 위젯(포맷 542, `Tipc`)

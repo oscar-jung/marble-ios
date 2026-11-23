@@ -331,8 +331,15 @@ mg_texture_import(void *ptr, size_t size, unsigned mtl_format, unsigned w, unsig
    /* the pages from the one ptr starts in; the texture at its offset there (CA's glyph atlases sit at +0x100) */
    uintptr_t base = (uintptr_t)ptr & ~(uintptr_t)16383;
    unsigned off = (unsigned)((uintptr_t)ptr - base);
+   /* the import ends where the last row ends: mesa-ios.patch relaxes fd6's
+    * check against the layout's 4 KiB-rounded size, which ran past CA's
+    * tight label buffers (Settings, R3c-9) */
    size_t len = (off + size + 16383) & ~(size_t)16383;
-   return import((void *)base, len, &t, stride, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE, off);
+   void *r = import((void *)base, len, &t, stride, PIPE_HANDLE_USAGE_FRAMEBUFFER_WRITE, off);
+   if (!r)
+      marbledrm_log("mgpu: texture import %p +%#x %ux%u stride %u (%zu bytes) failed\n", (void *)base, off, w, h,
+                    stride, len);
+   return r;
 }
 
 /* -replaceRegion:...: CPU bytes into one level/slice */

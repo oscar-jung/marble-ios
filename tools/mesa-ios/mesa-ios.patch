@@ -124,3 +124,25 @@ index accf366..84edd88 100644
     /* Layered rendering always needs bypass. */
     for (unsigned i = 0; i < pfb->nr_cbufs; i++) {
        struct pipe_surface *psurf = &pfb->cbufs[i];
+diff --git a/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc b/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
+index e433f29..cd9fa7f 100644
+--- a/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
++++ b/src/gallium/drivers/freedreno/a6xx/fd6_resource.cc
+@@ -314,7 +314,16 @@ layout_resource_for_handle(struct fd_resource *rsc, struct winsys_handle *handle
+       return false;
+    }
+ 
+-   if (rsc->layout.size > fd_bo_size(rsc->bo)) {
++   /* marble: imported linear textures end where their last row ends; the
++    * layout's 4 KiB rounding of the slice can run past the caller's
++    * allocation (CA's label textures at +0x100 in tight buffers).
++    */
++   uint64_t used = rsc->layout.size;
++   if (tile_mode == TILE6_LINEAR && !ubwc && prsc->last_level == 0 && prsc->array_size == 1 &&
++       prsc->depth0 == 1)
++      used = handle->offset + (uint64_t)handle->stride * (prsc->height0 - 1) +
++             util_format_get_stride(prsc->format, prsc->width0);
++   if (used > fd_bo_size(rsc->bo)) {
+       if (FD_DBG(LAYOUT))
+          mesa_loge("invalid size (%" PRIu64 " vs %u) for: %" PRSC_FMT, rsc->layout.size,
+                    fd_bo_size(rsc->bo), PRSC_ARGS(prsc));
