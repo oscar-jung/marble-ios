@@ -604,3 +604,13 @@ R3(실제 MTLDevice)를 네 단계로 나눔:
   - GPU 행은 사라짐. 명령 버퍼 처리량은 2–3배(37–52/s)
   - 그러나 화면이 멈칫하고 깜빡임(사용자 확인). 타임아웃은 없음 → 동기화/순서 문제로 추정. CPU나 화면 복사가 GPU가 끝나기 전 버퍼를 읽는 것 등. 확인 안 함
   - 합치기는 계속 `MG_MERGE_SUBMITS=1`일 때만. 진단 빌드: `EXTRA_CFLAGS=-DMARBLE_MERGE`
+- **합치기 3차 시도**: 커널 지연 해제(아래)를 넣고도 깜빡임과 멈칫거림이 더 심해짐(사용자) → 합치기는 접음
+- **submit 비용 측정** (패치 1033, `gpusubmit-cost.log`): 스크롤 중 submit 한 번에 링 대기 1 µs, 나머지 4 µs, **캐시 청소 1.4–1.7 ms(약 21 MB)**
+  - 21 MB는 CA의 전체 화면 렌더 타깃 2개(1125×2436×4 ≈ 11 MB씩)
+- **청소 건너뛰기 시도** (`gpusubmit-skipclean.log`): GPU가 마지막으로 쓴 imported BO는 CPU_PREP 전까지 청소 안 함
+  - 청소 0.3–0.9 ms(12.6 MB), 명령 버퍼 최대 53/s(이전 15–18)
+  - Mesa 자체 BO에도 적용하면 부팅 중 CP 행 → imported 메모리로만 제한
+  - 그래도 **심하게 깜빡이고 깨짐**(사용자 영상). CPU가 CPU_PREP 없이 그 surface에 쓰는 경로가 있음(다른 프로세스, CA 자체로 추정)
+  - → `marblegpuflush=3`일 때만. 기본은 목록의 BO 전부 청소
+- **커널 지연 해제**: Mesa는 마지막 submit을 큐에 넣자마자 BO를 닫음. 지금은 그 submit의 fence가 지날 때까지 매핑을 유지함(zombie) → 기본 빌드에서 글리치 없음(사용자 확인)
+- 다음 후보: 어떤 CPU 쓰기가 그 surface를 건드리는지 찾기(IOSurface lock 추적 등). 또는 GPU IO-coherency(GPU 페이지 테이블 캐시 속성)로 청소 자체를 없애기

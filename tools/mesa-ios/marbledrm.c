@@ -260,6 +260,9 @@ gem_submit(struct drm_msm_gem_submit *r)
    for (unsigned i = 0; i < r->nr_bos && i < 4096; i++) {
       uint32_t h = bos[i].handle;
       uint32_t kh = valid(h) ? (uint32_t)bo[h].khandle : 0;
+      /* bit 31: the GPU writes it (render target): the kernel stops cleaning it (R3d) */
+      if (kh && (bos[i].flags & MSM_SUBMIT_BO_WRITE))
+         kh |= 0x80000000u;
       memcpy(ibs + len, &kh, 4);
       len += 4;
    }

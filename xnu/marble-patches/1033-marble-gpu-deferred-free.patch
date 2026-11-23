@@ -1,0 +1,234 @@
+marble: free GPU BOs after their last fence; submit cost timing (G5 R3d)
+
+- Mesa closes a BO as soon as its last submit is queued; msm keeps it
+  alive until the GPU is done, this service unmapped it at once. A freed
+  BO now stays mapped (a zombie) until the fence of the last submit has
+  passed; any locked user client call reaps the zombies and releases their
+  import wiring.
+- The submit logs, every 500 submits, the average time waiting for ring
+  space, cleaning caches (and how many KiB) and the rest. Cleaning was
+  1.4-1.7 ms, 21 MB, per submit while scrolling; the rest is microseconds.
+- marbledrm marks BOs the GPU writes (bit 31 of the handle). With
+  marblegpuflush=3, imported BOs the GPU wrote last and the CPU has not
+  CPU_PREP'd since are not cleaned: 2-3x the throughput, but it flickers
+  badly (CPU writes reach those surfaces without CPU_PREP), so it is off
+  by default.
+
+--- a/bsd/dev/marble_gpu.c
++++ b/bsd/dev/marble_gpu.c
+@@ -1423,6 +1423,8 @@
+ static uint64_t va_used[GPU_VA_CHUNKS / 64];
+ static unsigned va_rover;
+ static uint32_t fence_seq;
++static uint32_t gpu_fence_done(void);
++static int bo_release(unsigned handle, void **cookie);
+ /*
+  * Buffer objects. kva is the kernel alias the cache maintenance goes
+  * through; cookie belongs to the user client (an import's wiring);
+@@ -1434,7 +1436,11 @@
+ 	void *owner, *cookie;
+ 	uint8_t used, own_mem, cpu;     /* cpu: user space maps it (flush around submit/wait) */
+ 	uint8_t fixed;
++	uint8_t zombie;                 /* freed while the GPU may still use it: released at free_seq */
++	uint8_t gpu_owned;              /* the GPU wrote it last, no CPU access since: no clean needed */
++	uint32_t free_seq;
+ } bos[GPU_BO_MAX];
++static unsigned zombies;
+ static unsigned nbos;                   /* slots ever used (high-water mark) */
+ static unsigned bos_live, bos_peak;
+ static uint64_t bytes_live;
+@@ -1722,9 +1728,51 @@
+ marble_gpu_bo_free(unsigned handle, void *owner, void **cookie)
+ {
+ 	struct gpu_bo *b = &bos[handle];
+-	if (handle >= nbos || !b->used || (owner && b->owner != owner)) {
++	if (handle >= nbos || !b->used || b->zombie || (owner && b->owner != owner)) {
+ 		return -1;
+ 	}
++	/*
++	 * R3d: Mesa closes a BO as soon as its last submit is queued, not when
++	 * the GPU is done with it (msm keeps it alive in the kernel until then).
++	 * Unmapping it at once let the GPU read freed or reused memory: flicker
++	 * with merged submits. Keep it until the fence of the last submit.
++	 */
++	if (gpu_fence_done() != fence_seq) {
++		b->zombie = 1;
++		b->free_seq = fence_seq;
++		b->owner = NULL;
++		zombies++;
++		*cookie = NULL;
++		return 1;
++	}
++	return bo_release(handle, cookie);
++}
++
++/* zombies whose fence has passed: really free them, hand the cookies back */
++void
++marble_gpu_reap(void (*release)(void *cookie))
++{
++	if (!zombies) {
++		return;
++	}
++	uint32_t done = gpu_fence_done();
++	for (unsigned h = 1; h < nbos && zombies; h++) {
++		struct gpu_bo *b = &bos[h];
++		if (b->used && b->zombie && (int32_t)(done - b->free_seq) >= 0) {
++			void *cookie = NULL;
++			zombies--;
++			bo_release(h, &cookie);
++			if (release && cookie) {
++				release(cookie);
++			}
++		}
++	}
++}
++
++static int
++bo_release(unsigned handle, void **cookie)
++{
++	struct gpu_bo *b = &bos[handle];
+ 	gpu_ptes(b->va, (unsigned)(b->size >> 12), NULL, 0);
+ 	if (!b->fixed) {
+ 		va_free(b->va, b->size);
+@@ -1794,9 +1842,44 @@
+ {
+ 	if (h > 0 && h < nbos && bos[h].used && bos[h].cpu) {
+ 		FlushPoC_DcacheRegion(bos[h].kva, (vm_size_t)bos[h].size);
++		bos[h].gpu_owned = 0;   /* CPU access (CPU_PREP): clean it on the next submit again */
+ 	}
+ }
+ 
++/*
++ * Before a submit: clean what the CPU may have written. A BO the GPU wrote
++ * last, untouched by the CPU since (no CPU_PREP), has no dirty lines: CA's
++ * full-screen render targets were 21 MB, 1.5 ms, of cleaning per submit
++ * (R3d). But CPU writes to those surfaces happen without CPU_PREP (other
++ * processes, CA itself): skipping them flickered and tore badly. So the
++ * skip is opt-in, marblegpuflush=3; by default every listed BO is cleaned.
++ */
++static void
++flush_for_submit(const uint32_t *bo_h, unsigned nbo)
++{
++	static int every = -1;
++	if (every < 0) {
++		int v = 0;
++		PE_parse_boot_argn("marblegpuflush", &v, sizeof(v));
++		every = v != 3;
++	}
++	for (unsigned i = 0; i < nbo; i++) {
++		unsigned h = bo_h[i] & 0x7fffffffu;
++		if (h == 0 || h >= nbos || !bos[h].used || !bos[h].cpu) {
++			continue;
++		}
++		if (every || !bos[h].gpu_owned) {
++			FlushPoC_DcacheRegion(bos[h].kva, (vm_size_t)bos[h].size);
++		}
++		/* only imported memory (IOSurfaces, CA's render targets): Mesa's own
++		 * BOs mix CPU-written commands with GPU-written words (fences), and
++		 * skipping them hung the CP at boot */
++		if ((bo_h[i] & 0x80000000u) && !bos[h].own_mem) {
++			bos[h].gpu_owned = 1;
++		}
++	}
++}
++
+ int
+ marble_gpu_submit(const uint64_t *ib_va, const uint32_t *ib_dw, unsigned n, const uint32_t *bo_h, unsigned nbo,
+     uint32_t *seqno)
+@@ -1806,6 +1889,8 @@
+ 	}
+ 	/* room in the ring: 4 dwords per IB + a wait-for-idle after each + fence write */
+ 	uint32_t need = 5 * n + 1 + 4 + 8;
++	static uint64_t st_n, st_ring, st_flush, st_rest, st_bytes;
++	uint64_t t0 = mach_absolute_time();
+ 	for (int t = 0; t < 100000; t++) {
+ 		uint32_t rptr = gpu_rd(R_CP_RB_RPTR);
+ 		if (((rptr + RING_DW - ring_w - 1) % RING_DW) >= need) {
+@@ -1813,13 +1898,19 @@
+ 		}
+ 		delay(10);
+ 	}
++	uint64_t t1 = mach_absolute_time();
+ 	if (bo_h && !marble_gpu_flush_all_mode()) {
+ 		for (unsigned i = 0; i < nbo; i++) {
+-			marble_gpu_flush_bo(bo_h[i]);
++			unsigned h = bo_h[i] & 0x7fffffffu;
++			if (h > 0 && h < nbos && bos[h].used && bos[h].cpu && !bos[h].gpu_owned) {
++				st_bytes += bos[h].size;
++			}
+ 		}
++		flush_for_submit(bo_h, nbo);
+ 	} else {
+ 		marble_gpu_flush_cpu();
+ 	}
++	uint64_t t2 = mach_absolute_time();
+ 	for (unsigned i = 0; i < n; i++) {
+ 		ring_pkt7(CP_INDIRECT_BUFFER, 3);
+ 		ring_out((uint32_t)ib_va[i]);
+@@ -1840,9 +1931,31 @@
+ 	FlushPoC_DcacheRegion(gm + GM_RING, 0x8000);
+ 	gpu_wr(R_CP_RB_WPTR, ring_w);
+ 	*seqno = fence_seq;
++	/* R3d: where a submit's time goes, every 500 submits */
++	uint64_t t3 = mach_absolute_time();
++	st_ring += t1 - t0;
++	st_flush += t2 - t1;
++	st_rest += t3 - t2;
++	if (++st_n % 500 == 0) {
++		uint64_t a, b, c;
++		absolutetime_to_nanoseconds(st_ring / 500, &a);
++		absolutetime_to_nanoseconds(st_flush / 500, &b);
++		absolutetime_to_nanoseconds(st_rest / 500, &c);
++		printf("MARBLE GPU: %llu submits, avg us: ring wait %llu, cache flush %llu (%llu KiB), rest %llu\n", st_n,
++		    a / 1000, b / 1000, st_bytes / 500 >> 10, c / 1000);
++		st_ring = st_flush = st_rest = st_bytes = 0;
++	}
+ 	return 0;
+ }
+ 
++/* the last fence the GPU wrote */
++static uint32_t
++gpu_fence_done(void)
++{
++	FlushPoC_DcacheRegion(gm + GM_SCRATCH + GPU_FENCE_OFF, 64);
++	return *(volatile uint32_t *)(gm + GM_SCRATCH + GPU_FENCE_OFF);
++}
++
+ /* without the user client lock; the caller flushes (marble_gpu_flush_cpu) with it after */
+ int
+ marble_gpu_wait(uint32_t seqno, unsigned timeout_ms)
+--- a/iokit/Kernel/arm/MarbleAccelerator.cpp
++++ b/iokit/Kernel/arm/MarbleAccelerator.cpp
+@@ -63,6 +63,7 @@
+ int marble_gpu_bo_import(const uint64_t *pa, unsigned npages, vm_offset_t kva, void *owner, void *cookie,
+     unsigned *handle, uint64_t *va);
+ int marble_gpu_bo_free(unsigned handle, void *owner, void **cookie);
++void marble_gpu_reap(void (*release)(void *cookie));
+ int marble_gpu_bo_next_of(void *owner);
+ int marble_gpu_submit(const uint64_t *ib_va, const uint32_t *ib_dw, unsigned n, const uint32_t *bo_h, unsigned nbo,
+     uint32_t *seqno);
+@@ -115,10 +116,14 @@
+ MarbleGPUUserClient::freeBO(unsigned handle)
+ {
+ 	void *cookie = NULL;
+-	if (marble_gpu_bo_free(handle, this, &cookie)) {
++	int r = marble_gpu_bo_free(handle, this, &cookie);
++	if (r < 0) {
+ 		return kIOReturnBadArgument;
+ 	}
+-	import_release(cookie);
++	if (r == 0) {
++		import_release(cookie);
++	}
++	/* r == 1: the GPU may still use it; marble_gpu_reap releases it later */
+ 	return kIOReturnSuccess;
+ }
+ 
+@@ -239,6 +244,7 @@
+ 		return kIOReturnSuccess;
+ 	}
+ 	IOLockLock(marble_gpu_lock);
++	marble_gpu_reap(import_release);   /* BOs freed while the GPU still had them */
+ 	switch (selector) {
+ 	case 0:
+ 		if (a->scalarOutputCount < 2) {
