@@ -614,3 +614,11 @@ R3(실제 MTLDevice)를 네 단계로 나눔:
   - → `marblegpuflush=3`일 때만. 기본은 목록의 BO 전부 청소
 - **커널 지연 해제**: Mesa는 마지막 submit을 큐에 넣자마자 BO를 닫음. 지금은 그 submit의 fence가 지날 때까지 매핑을 유지함(zombie) → 기본 빌드에서 글리치 없음(사용자 확인)
 - 다음 후보: 어떤 CPU 쓰기가 그 surface를 건드리는지 찾기(IOSurface lock 추적 등). 또는 GPU IO-coherency(GPU 페이지 테이블 캐시 속성)로 청소 자체를 없애기
+- **IO-coherency 시험** (패치 1034, `marblegpucoherent=1`, `gpucoherent-1.log`): BO를 WB 캐시(MAIR 0, inner shareable)로 매핑하고 캐시 관리를 전부 생략
+  - submit 0.03 ms, 스크롤도 더 부드러움
+  - 그러나 깜빡임이 더 심해짐(사용자) → 이 방식으로는 Adreno가 CPU 캐시를 snoop하지 않음. vendor DT의 kgsl SMMU에도 `dma-coherent` 없음
+  - 기본값은 꺼짐
+- **R3d 결론**:
+  - 남은 병목은 submit마다 큰 렌더 타깃의 캐시 청소
+  - 줄이는 세 방법(합치기, 청소 건너뛰기, coherency)은 모두 글리치를 냄
+  - 기본 빌드(60 Hz, 콘솔 끔, 목록 BO 청소, 지연 해제)는 글리치 없음

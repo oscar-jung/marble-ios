@@ -18,5 +18,6 @@ These are applied after the ios-sweet patch set (`third_party/ios-sweet/xnu/patc
 - `1031-marble-gpu-frame-time.patch`: GPU frame time: cache maintenance only for the BOs a submit names (and the one BO on CPU_PREP, selector 7) instead of every CPU-backed BO on each submit and wait; 256 IBs per submit; panel copy timing. `marblegpuflush=1` restores flushing everything.
 - `1032-marble-gpu-wfi-between-ibs.patch`: CP_WAIT_FOR_IDLE between the IBs of one submit. Merged Mesa submits (`MG_MERGE_SUBMITS=1`) stop hanging the GPU with it, but still flicker, so merging stays off.
 - `1033-marble-gpu-deferred-free.patch`: a freed BO stays mapped until the fence of the last submit has passed (Mesa closes BOs before the GPU is done); per-submit timing (ring wait / cache clean / rest); `marblegpuflush=3` skips cleaning imported BOs the GPU wrote last (fast, but flickers: off by default).
+- `1034-marble-gpu-coherent-test.patch`: `marblegpucoherent=1` maps BOs write-back cacheable and skips cache maintenance. Submits get ~50x cheaper but the screen flickers (the GPU does not snoop CPU caches this way): test switch, off by default.
 
 These need the marble ADT from `tools/mkadt_marble.py` and the cmdline `sweettouch=0 sweetkeys=0` (the sweet touch/keys drivers poke SM7150 addresses; battery is off by default; USB is `sweetusb=3` in shim/'s cmdline, UFS without `/sweet-ufs`).

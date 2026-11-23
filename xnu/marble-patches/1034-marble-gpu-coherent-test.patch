@@ -1,0 +1,70 @@
+marble: IO-coherency test mode for GPU buffer objects (G5 R3d, off)
+
+Boot-arg marblegpucoherent=1 maps buffer objects write-back cacheable
+(MAIR attr 0, inner shareable) instead of normal non-cacheable and skips
+all CPU cache maintenance for them. Submits drop from ~1.5 ms to ~0.03 ms
+and scrolling is smoother, but it flickers more (gpucoherent-1): the
+Adreno's accesses through kgsl-smmu do not snoop the CPU caches this way
+(the vendor DT has no dma-coherent on the kgsl SMMU either). Kept as a
+test switch, off by default.
+
+--- a/bsd/dev/marble_gpu.c
++++ b/bsd/dev/marble_gpu.c
+@@ -1471,7 +1471,27 @@
+  * pa0 + i pages (pas == NULL, pa0 != 0), or clear them (unmap). Normal
+  * non-cacheable, RW at any EL. Only the PTEs written are cleaned.
+  */
++/*
++ * R3d experiment, boot-arg marblegpucoherent=1: map buffer objects
++ * write-back cacheable (MAIR attr 0) instead of non-cacheable (attr 2) and
++ * skip all CPU cache maintenance for them, in case the Adreno's accesses
++ * through kgsl-smmu snoop the CPU caches (IO coherency). Off by default.
++ */
+ static int
++gpu_coherent(void)
++{
++	static int c = -1;
++	if (c < 0) {
++		int v = 0;
++		PE_parse_boot_argn("marblegpucoherent", &v, sizeof(v));
++		c = v != 0;
++		printf("MARBLE GPU: buffer objects %s\n", c ? "write-back cacheable, no cache maintenance (coherent test)" :
++		    "non-cacheable, cleaned around submits");
++	}
++	return c;
++}
++
++static int
+ gpu_ptes(uint64_t va, unsigned npages, const uint64_t *pas, uint64_t pa0)
+ {
+ 	uint64_t *l1 = (uint64_t *)(gm + GM_L1);
+@@ -1514,7 +1534,8 @@
+ 		uint64_t *pte = l3_of[i1][i2] + i3;
+ 		for (unsigned k = 0; k < cnt; k++) {
+ 			uint64_t pa = unmap ? 0 : pas ? pas[i + k] : pa0 + ((uint64_t)(i + k) << 12);
+-			pte[k] = unmap ? 0 : pa | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) | (2ULL << 2) | 3;
++			pte[k] = unmap ? 0 : pa | (1ULL << 10) | (3ULL << 8) | (1ULL << 6) |
++			    ((gpu_coherent() ? 0ULL : 2ULL) << 2) /* AttrIndx: 0 WB, 2 NC */ | 3;
+ 		}
+ 		CleanPoC_DcacheRegion((vm_offset_t)pte, cnt * 8);
+ 		i += cnt;
+@@ -1840,7 +1861,7 @@
+ void
+ marble_gpu_flush_bo(unsigned h)
+ {
+-	if (h > 0 && h < nbos && bos[h].used && bos[h].cpu) {
++	if (h > 0 && h < nbos && bos[h].used && bos[h].cpu && !gpu_coherent()) {
+ 		FlushPoC_DcacheRegion(bos[h].kva, (vm_size_t)bos[h].size);
+ 		bos[h].gpu_owned = 0;   /* CPU access (CPU_PREP): clean it on the next submit again */
+ 	}
+@@ -1899,7 +1920,9 @@
+ 		delay(10);
+ 	}
+ 	uint64_t t1 = mach_absolute_time();
+-	if (bo_h && !marble_gpu_flush_all_mode()) {
++	if (gpu_coherent()) {
++		/* nothing: the GPU sees the CPU's caches */
++	} else if (bo_h && !marble_gpu_flush_all_mode()) {
+ 		for (unsigned i = 0; i < nbo; i++) {
+ 			unsigned h = bo_h[i] & 0x7fffffffu;
+ 			if (h > 0 && h < nbos && bos[h].used && bos[h].cpu && !bos[h].gpu_owned) {
