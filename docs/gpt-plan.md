@@ -101,3 +101,13 @@
 1. iOS 파티션 크기 (안: 32 GiB)
 2. 쓰기 방법 (안: A, shim 직접 쓰기)
 3. Android 데이터 백업 시점 (단계 3 직전)
+
+## 복구 (2026-11-27) ✅ (`build-local/logs/gptrestore-dry.log`, `gptrestore-yes.log`)
+- **cust**: `fastboot flash cust build-local/backup/cust-original.img` (raw 이미지를 fastboot가 sparse 3조각으로 보냄, 사용자 실행)
+- **GPT**: `make gptrestore` dry run은 거부함. 디스크가 `gpt-new`와 바이트 단위로 달랐음
+  - 현재 GPT를 덤프해 비교(`build-local/backup/lun0-gpt-before-restore/`): 슬롯 23/24(`vbmeta_system_a/_b`)의 타입 GUID가 서로 바뀌어 있었음. Qualcomm A/B 슬롯 전환 표시(ROM 설치)
+  - 복구 대상 `build-local/gpt-restore/`: 원본 GPT + 슬롯 23/24만 현재 값(활성 슬롯 유지). CRC 다시 계산, `gpt_marble.py show` 통과
+  - `make gptwrite GPT_FROM=…/lun0-gpt-before-restore GPT_TO=…/gpt-restore`: dry run 통과(블록 4개) → 쓰기, 양쪽 모두 다시 읽어 일치
+  - ABL: `partition-size:userdata` = 0x380CDFB000(원래 크기), `ios` 없음
+- `fastboot -w` → `fastboot reboot`: Android 초기화 상태로 정상 부팅, 저장 공간 원래 용량(사용자 확인)
+- **남은 것**: `boot_a`의 KernelSU 패치(원본 boot 이미지 백업 없음). 부트로더는 언락 상태로 둠
